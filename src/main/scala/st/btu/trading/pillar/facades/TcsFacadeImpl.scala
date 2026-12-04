@@ -24,12 +24,10 @@ final class TcsFacadeImpl[F[_]: Monad: Logging] private (
   operationsGrpc: OperationsServiceFs2Grpc[F, Metadata]
 ) extends TcsFacade[F] {
 
-  private val metadata = TcsGrpc.bearerMetadata(token)
-
   def operations(since: ZonedDateTime, until: ZonedDateTime): F[List[OperationItem]] =
     TcsFacadeImpl.allOperations(
       operationsGrpc,
-      metadata,
+      () => TcsGrpc.bearerMetadata(token),
       brokerAccountId,
       zonedDtToTimestamp(since),
       zonedDtToTimestamp(until)
@@ -46,9 +44,10 @@ object TcsFacadeImpl {
   // The most operations GetOperationsByCursor returns per page.
   private val OperationsPageLimit = 1000
 
+  // Every page is asked for with headers of its own, for the reason `TcsGrpc.callHeaders` gives.
   private[facades] def allOperations[F[_]: Monad](
     operationsGrpc: OperationsServiceFs2Grpc[F, Metadata],
-    metadata: Metadata,
+    headers: () => Metadata,
     brokerAccountId: tcs.BrokerAccountId,
     since: Timestamp,
     until: Timestamp
@@ -63,7 +62,7 @@ object TcsFacadeImpl {
           limit = OperationsPageLimit.some,
           withoutTrades = true.some
         )
-        operationsGrpc.getOperationsByCursor(request, metadata).map { page =>
+        operationsGrpc.getOperationsByCursor(request, headers()).map { page =>
           val all = fetched ++ page.items
           Either.cond(!page.hasNext, all.toList, (page.nextCursor.some, all))
         }
@@ -79,7 +78,9 @@ object TcsFacadeImpl {
   )(implicit logs: Logs[I, F], liftFI: Lift[F, I]): Resource[I, TcsFacadeImpl[F]] =
     for {
       channel <- TcsGrpc.channel[I](proxy)
-      operationsGrpc <- OperationsServiceFs2Grpc.stubResource[F](channel).mapK(liftFI.liftF)
+      operationsGrpc <- OperationsServiceFs2Grpc
+        .stubResource[F](channel, TcsGrpc.clientOptions())
+        .mapK(liftFI.liftF)
       facade <- Resource.eval(
         logs
           .forService[TcsFacade[F]]

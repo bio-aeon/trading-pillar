@@ -3,14 +3,15 @@ package st.btu.trading.pillar.facades
 import cats.effect.IO
 import cats.effect.testing.specs2.CatsEffect
 import com.comcast.ip4s.*
-import io.grpc.HttpConnectProxiedSocketAddress
+import io.grpc.{CallOptions, HttpConnectProxiedSocketAddress, Metadata}
 import org.specs2.mutable.Specification
-import st.btu.trading.pillar.models.HttpProxy
+import st.btu.trading.pillar.models.{HttpProxy, tcs}
 
 import java.io.{BufferedReader, InputStreamReader}
 import java.net.{InetAddress, InetSocketAddress, ServerSocket}
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
 import scala.concurrent.duration.*
 
 class TcsGrpcSpec extends Specification with CatsEffect {
@@ -32,6 +33,8 @@ class TcsGrpcSpec extends Specification with CatsEffect {
   private val WaitLimit = 5.seconds
 
   private val tinkoffAddress = InetSocketAddress.createUnresolved(TcsGrpc.ApiHost, TcsGrpc.ApiPort)
+
+  private val AuthorizationKey = Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER)
 
   // Accepts one connection and reads its first line, which the proxied channel opens with CONNECT.
   // The socket timeouts bound both waits, since IO cannot cancel a blocked accept or read.
@@ -75,6 +78,26 @@ class TcsGrpcSpec extends Specification with CatsEffect {
             .use(channel => IO.blocking(channel.getState(true)) *> firstLineReceivedBy(server))
             .map(_ must beEqualTo(s"CONNECT ${TcsGrpc.ApiHost}:${TcsGrpc.ApiPort} HTTP/1.1"))
         }(server => IO.blocking(server.close()))
+      }
+    }
+
+    "call headers" >> {
+      "are new for every call, each carrying the token" >> {
+        val headers = TcsGrpc.callHeaders(tcs.Token("t.not-a-secret"))
+        val (first, second) = (headers(()), headers(()))
+        (first must not(beTheSameAs(second))) and
+          (List(first, second).map(_.get(AuthorizationKey)) must_== List.fill(2)(
+            "Bearer t.not-a-secret"
+          ))
+      }
+    }
+
+    "client options" >> {
+      "give each call a deadline the timeout after it starts" >> {
+        val deadline =
+          TcsGrpc.clientOptions(10.seconds).callOptionsFn(CallOptions.DEFAULT).getDeadline
+        (deadline must not(beNull)) and
+          (deadline.timeRemaining(TimeUnit.SECONDS) must beBetween(9L, 10L))
       }
     }
 

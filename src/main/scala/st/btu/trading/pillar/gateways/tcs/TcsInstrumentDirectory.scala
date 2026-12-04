@@ -205,15 +205,12 @@ object TcsInstrumentDirectory {
     proxy: Option[HttpProxy],
     storage: BrokerInstrumentStorage[F],
     zone: ZoneId
-  )(implicit logs: Logs[I, F], liftFI: Lift[F, I]): Resource[I, TcsInstrumentDirectory[F]] = {
-    val metadata = TcsGrpc.bearerMetadata(token)
-
+  )(implicit logs: Logs[I, F], liftFI: Lift[F, I]): Resource[I, TcsInstrumentDirectory[F]] =
     for {
       channel <- TcsGrpc.channel[I](proxy)
       instrumentsStub <- InstrumentsServiceFs2Grpc
-        .clientResource[F, Unit](channel, (_: Unit) => metadata)
+        .clientResource[F, Unit](channel, TcsGrpc.callHeaders(token), TcsGrpc.clientOptions())
         .mapK(liftFI.liftF)
       directory <- Resource.eval(create[I, F](instrumentsStub, storage, zone))
     } yield directory
-  }
 }

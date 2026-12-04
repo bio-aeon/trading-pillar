@@ -409,8 +409,10 @@ trading-pillar change the consumer needs to see.
 - Telegram bot plumbing and the Tinkoff Invest portfolio-operations sync: used in production by an
   earlier version of this library.
 - The operations sync for each Tinkoff account it is given, with the translation of every operation
-  into the broker-neutral `AccountOperation`: implemented and covered by the test suite, but not
-  yet used in production. The valuation, the tax services and `/export` read the translations.
+  into the broker-neutral `AccountOperation`: implemented, covered by the test suite and used in
+  production. It reads a day of an account's history per call, a second apart while the account is
+  behind and every two minutes once it has caught up. The valuation, the tax services and `/export`
+  read the translations.
 - The statement sync for each Interactive Brokers account it is given, with the translation of every
   row into `AccountOperation`s and the reconciliation of the recorded positions with the Open
   Positions IB reports: implemented and covered by the test suite, but not yet used in production.

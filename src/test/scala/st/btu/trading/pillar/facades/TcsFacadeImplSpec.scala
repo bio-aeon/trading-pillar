@@ -27,8 +27,13 @@ class TcsFacadeImplSpec extends Specification with CatsEffect {
   )
 
   private def allOperationsOver(service: TcsOperationsFakes.FakeOperationsService) =
-    TcsFacadeImpl
-      .allOperations[IO](service, new Metadata(), tcs.BrokerAccountId(accountNumber), since, until)
+    TcsFacadeImpl.allOperations[IO](
+      service,
+      () => new Metadata(),
+      tcs.BrokerAccountId(accountNumber),
+      since,
+      until
+    )
 
   "TcsFacadeImpl" >> {
     "allOperations" >> {
@@ -55,6 +60,17 @@ class TcsFacadeImplSpec extends Specification with CatsEffect {
         } yield requests.map(r => (r.accountId, r.from, r.to, r.limit)) must_== List.fill(2)(
           (accountNumber, Some(since), Some(until), Some(1000))
         )
+      }
+
+      "asks for each page with headers of its own" >> {
+        for {
+          service <- TcsOperationsFakes.operationsService(twoPages)
+          _ <- allOperationsOver(service)
+          headers <- service.cursorRequestHeaders
+        } yield headers match {
+          case List(first, second) => first must not(beTheSameAs(second))
+          case other => ko(s"expected two requests, got ${other.size}")
+        }
       }
     }
   }

@@ -13,6 +13,7 @@ import ru.tinkoff.piapi.contract.v1.operations.OperationItem
 import st.btu.trading.pillar.data.ProcessContext
 import st.btu.trading.pillar.facades.TcsFacade
 import st.btu.trading.pillar.models.domain.*
+import st.btu.trading.pillar.models.market.Prices
 import st.btu.trading.pillar.storages.TcsPortfolioOperationStorage
 import tofu.WithContext
 import tofu.kernel.types.Throws
@@ -114,13 +115,11 @@ final class TcsPortfolioServiceImpl[F[_]: Logging] private (
       .map(Instant.ofEpochMilli)
       .map(ZonedDateTime.ofInstant(_, ZoneId.systemDefault()))
 
+  // Tinkoff gives the units and the nano of an amount the same sign.
   private def moneyToBigDecimal(money: MoneyValue): F[BigDecimal] =
-    (money.units > 0 && money.nano < 0)
-      .pure[F]
-      .ifM(
-        R.raise(new Exception(s"Inconsistent money value $money")),
-        BigDecimal(money.units + money.nano / 1000000000.0).pure[F]
-      )
+    if ((money.units > 0 && money.nano < 0) || (money.units < 0 && money.nano > 0))
+      R.raise(new Exception(s"Inconsistent money value $money"))
+    else Prices.fromUnitsNano(money.units, money.nano).pure[F]
 
 }
 

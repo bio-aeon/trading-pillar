@@ -326,10 +326,11 @@ class code) and `zone = ZoneId.of("Europe/Moscow")` (MOEX's trading timezone) - 
 values a consumer wires for a MOEX ticker like `SBER`. A ticker listed on another board names it in
 its own `SourceSetting.Tinkoff(Some(classCode))` instead of changing the default - see
 ["Routing multiple sources"](#routing-multiple-sources-marketdatasources). `resource` opens its own
-Netty gRPC channel (`useTransportSecurity()`) and builds the
-`InstrumentsServiceFs2Grpc`/`MarketDataServiceFs2Grpc` stubs with the Bearer-auth interceptor; `TcsMarketDataSource.create` is the lower-level constructor
-for callers (tests, or an app that already manages the gRPC stubs) that supply the stubs directly -
-see `TcsMarketDataSourceSpec`.
+Netty gRPC channel over TLS and builds the `InstrumentsServiceFs2Grpc`/`MarketDataServiceFs2Grpc`
+stubs. Every call carries the Bearer token in headers of its own and ends with `DEADLINE_EXCEEDED`,
+a `Transient` error, if it takes over 30 seconds. `TcsMarketDataSource.create` is the lower-level
+constructor for callers (tests, or an app that already manages the gRPC stubs) that supply the stubs
+directly - see `TcsMarketDataSourceSpec`.
 
 ## Binance implementation (`BinanceMarketDataSource`)
 
@@ -446,7 +447,8 @@ fetched with the record. The directory is the only writer of terms:
   asked again a day later.
 - A failed call, or one that takes over 10 seconds, is logged with its cause and keeps the stored
   record without renewing `updatedAt`, so the next lookup tries again. The lookup answers with the
-  stored record either way. The refresh is the only Tinkoff call here with a deadline.
+  stored record either way. Every other call of the directory ends after 30 seconds, as the market
+  data source's do.
 
 Construction mirrors `TcsMarketDataSource`: `zone` is the exchange's time zone,
 `TcsMarketDataConfig.DefaultZone` (`Europe/Moscow`) unless the consumer's exchange differs, and

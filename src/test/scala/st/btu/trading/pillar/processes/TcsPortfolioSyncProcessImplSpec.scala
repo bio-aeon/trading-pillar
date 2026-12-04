@@ -26,19 +26,29 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
   private val second = AccountId(2)
 
   private val FastInterval = 10.millis
+  private val SlowInterval = 1.hour
+  private val FastPause = 1.milli
   private val PollEvery = 5.millis
-  private val Patience = 20.seconds
+  private val QuietPeriod = 300.millis
+  // Below the example's own timeout. A run without enough by then fails with an assertion error,
+  // since the CatsEffect integration reports any TimeoutException as a skipped example.
+  private val Patience = 5.seconds
 
   private val startOfSync = ZonedDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC)
 
-  // What a service was asked to do: by which account's service, in the context of which account,
-  // and what.
+  // What a service was asked to do: by which account's service, in the context of which account
+  // and trace id, and what.
   private enum Request {
     case Rebuild
     case Sync(from: Option[ZonedDateTime])
   }
 
-  private final case class Call(owner: AccountId, contextAccount: AccountId, request: Request)
+  private final case class Call(
+    owner: AccountId,
+    contextAccount: AccountId,
+    contextTraceId: String,
+    request: Request
+  )
 
   private final case class Harness(
     local: WithLocal[IO, ProcessContext],
@@ -46,12 +56,14 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
     alerts: FakeSystemAlerts
   ) {
 
-    // A service that records its calls, then does `rebuild` or `sync`. A sync reaches the point a
-    // day after the one it began from.
+    // A service that records its calls, then does `rebuild` or `sync`. A sync reaches the point
+    // `reach` gives for the one it began from: by default a day after it, long before now.
     def service(
       owner: AccountId,
       rebuild: IO[Unit] = IO.unit,
-      sync: IO[Unit] = IO.unit
+      sync: IO[Unit] = IO.unit,
+      reach: Option[ZonedDateTime] => IO[ZonedDateTime] = from =>
+        IO.pure(from.fold(startOfSync)(_.plusDays(1)))
     ): AccountSync[IO] =
       AccountSync(
         owner,
@@ -61,14 +73,16 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
             overlap: FiniteDuration,
             lastDt: Option[ZonedDateTime]
           ): IO[ZonedDateTime] =
-            record(owner, Request.Sync(lastDt)) >> sync.as(lastDt.fold(startOfSync)(_.plusDays(1)))
+            record(owner, Request.Sync(lastDt)) >> sync >> reach(lastDt)
 
           def rebuildTranslations: IO[Unit] = record(owner, Request.Rebuild) >> rebuild
         }
       )
 
     private def record(owner: AccountId, request: Request): IO[Unit] =
-      local.context.flatMap(context => calls.update(_ :+ Call(owner, context.accountId, request)))
+      local.context.flatMap(context =>
+        calls.update(_ :+ Call(owner, context.accountId, context.traceId, request))
+      )
 
     def callsOf(owner: AccountId): IO[List[Request]] =
       calls.get.map(_.filter(_.owner == owner).map(_.request))
@@ -76,19 +90,34 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
     def syncsOf(owner: AccountId): IO[Int] =
       callsOf(owner).map(_.count(_.isInstanceOf[Request.Sync]))
 
-    // Runs the process over `accounts` until `enough` holds, or until it ends by itself. The spec
-    // fails if neither happens within `Patience`.
-    def run(accounts: List[AccountSync[IO]], enough: IO[Boolean] = IO.pure(false)): IO[Unit] = {
+    def syncTraceIdsOf(owner: AccountId): IO[List[String]] =
+      calls.get.map(_.collect { case Call(`owner`, _, traceId, Request.Sync(_)) => traceId })
+
+    // Runs the process over `accounts`, syncing every `interval` once caught up, until `enough`
+    // holds, or until it ends by itself. The spec fails if neither happens within `Patience`.
+    def run(
+      accounts: List[AccountSync[IO]],
+      enough: IO[Boolean] = IO.pure(false),
+      interval: FiniteDuration = FastInterval
+    ): IO[Unit] = {
       implicit val withLocal: WithLocal[IO, ProcessContext] = local
       implicit val genUUID: GenUUID[IO] = GenUUID.syncGenUUID[IO]
       implicit val logging: Logging[IO] =
         Logging.Make.plain[IO].forService[TcsPortfolioSyncProcess[IO]]
       def untilEnough: IO[Unit] = enough.ifM(IO.unit, IO.sleep(PollEvery) >> untilEnough)
       IO.race(
-        new TcsPortfolioSyncProcessImpl[IO](accounts, alerts, FastInterval).run.compile.drain,
+        new TcsPortfolioSyncProcessImpl[IO](
+          accounts,
+          alerts,
+          interval,
+          FastPause
+        ).run.compile.drain,
         untilEnough
       ).void
-        .timeout(Patience)
+        .timeoutTo(
+          Patience,
+          IO.raiseError(new AssertionError(s"the process did not have enough within $Patience"))
+        )
     }
   }
 
@@ -146,6 +175,52 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
           Some(startOfSync),
           Some(startOfSync.plusDays(1))
         )
+      }
+
+      "while the window a sync read ends more than a window before now" >> {
+        "reads the next window after the catch-up pause rather than the interval" >> {
+          for {
+            h <- harness
+            _ <- h.run(
+              List(h.service(first)),
+              enough = h.syncsOf(first).map(_ >= 3),
+              interval = SlowInterval
+            )
+            requests <- h.callsOf(first)
+          } yield requests.collect { case Request.Sync(from) => from }.take(3) must_== List(
+            None,
+            Some(startOfSync),
+            Some(startOfSync.plusDays(1))
+          )
+        }
+
+        "reads each window under a trace id of its own" >> {
+          for {
+            h <- harness
+            _ <- h.run(
+              List(h.service(first)),
+              enough = h.syncsOf(first).map(_ >= 3),
+              interval = SlowInterval
+            )
+            traceIds <- h.syncTraceIdsOf(first)
+          } yield traceIds.take(3).distinct must haveSize(3)
+        }
+      }
+
+      "once a sync reaches the present" >> {
+        "waits the interval before syncing again" >> {
+          val reachNow =
+            (_: Option[ZonedDateTime]) => IO.realTimeInstant.map(_.atZone(ZoneOffset.UTC))
+          for {
+            h <- harness
+            _ <- h.run(
+              List(h.service(first, reach = reachNow)),
+              enough = IO.sleep(QuietPeriod).as(true),
+              interval = SlowInterval
+            )
+            syncs <- h.syncsOf(first)
+          } yield syncs must_== 1
+        }
       }
 
       "when an account's sync fails" >> {

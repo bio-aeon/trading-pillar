@@ -14,6 +14,9 @@ object TcsOperationsFakes {
 
   trait FakeOperationsService extends OperationsServiceFs2Grpc[IO, Metadata] {
     def cursorRequests: IO[List[GetOperationsByCursorRequest]]
+
+    // The headers each GetOperationsByCursor request came with, in the order of the requests.
+    def cursorRequestHeaders: IO[List[Metadata]]
   }
 
   // Answers GetOperationsByCursor from `pages`, keyed by the request's cursor, "" for the first
@@ -21,17 +24,20 @@ object TcsOperationsFakes {
   def operationsService(
     pages: Map[String, GetOperationsByCursorResponse]
   ): IO[FakeOperationsService] =
-    Ref.of[IO, List[GetOperationsByCursorRequest]](List.empty).map { requests =>
+    Ref.of[IO, List[(GetOperationsByCursorRequest, Metadata)]](List.empty).map { requests =>
       new FakeOperationsService {
         def getOperationsByCursor(
           request: GetOperationsByCursorRequest,
           ctx: Metadata
         ): IO[GetOperationsByCursorResponse] =
-          requests.update(_ :+ request) >> IO.fromOption(pages.get(request.cursor.getOrElse("")))(
-            new NoSuchElementException(s"no fake page at cursor ${request.cursor}")
-          )
+          requests.update(_ :+ (request -> ctx)) >>
+            IO.fromOption(pages.get(request.cursor.getOrElse("")))(
+              new NoSuchElementException(s"no fake page at cursor ${request.cursor}")
+            )
 
-        def cursorRequests: IO[List[GetOperationsByCursorRequest]] = requests.get
+        def cursorRequests: IO[List[GetOperationsByCursorRequest]] = requests.get.map(_.map(_._1))
+
+        def cursorRequestHeaders: IO[List[Metadata]] = requests.get.map(_.map(_._2))
 
         def getOperations(request: OperationsRequest, ctx: Metadata): IO[OperationsResponse] =
           unimplemented("getOperations")

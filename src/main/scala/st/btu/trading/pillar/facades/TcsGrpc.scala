@@ -3,6 +3,7 @@ package st.btu.trading.pillar.facades
 import cats.effect.{Resource, Sync}
 import cats.syntax.flatMap.*
 import cats.syntax.show.*
+import fs2.grpc.client.ClientOptions
 import fs2.grpc.syntax.all.*
 import io.grpc.netty.shaded.io.grpc.netty.{GrpcSslContexts, NettyChannelBuilder}
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext
@@ -13,7 +14,9 @@ import java.io.IOException
 import java.net.{InetAddress, InetSocketAddress, SocketAddress}
 import java.security.KeyStore
 import java.security.cert.{CertificateFactory, X509Certificate}
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.{TrustManagerFactory, X509TrustManager}
+import scala.concurrent.duration.*
 import scala.util.Using
 
 // Tinkoff Invest API gRPC wiring shared by every Tinkoff client: they connect to the same public
@@ -71,6 +74,21 @@ private[pillar] object TcsGrpc {
     md.put(authKey, s"Bearer ${token.show}")
     md
   }
+
+  /** How long one call to the API may take before it ends with `DEADLINE_EXCEEDED`. */
+  val CallTimeout: FiniteDuration = 30.seconds
+
+  /** The options of every client of the API: each call ends `timeout` after it starts. */
+  def clientOptions(timeout: FiniteDuration = CallTimeout): ClientOptions =
+    ClientOptions.default.configureCallOptions(
+      _.withDeadlineAfter(timeout.toMillis, TimeUnit.MILLISECONDS)
+    )
+
+  /** The headers of a client's calls, new ones for every call: gRPC adds to the headers of each
+    * call it starts, and `Metadata` is not thread-safe, so calls in flight together must not share
+    * them.
+    */
+  def callHeaders(token: tcs.Token): Unit => Metadata = _ => bearerMetadata(token)
 
   private[facades] def trustedRoots[I[_]: Sync]: I[Vector[X509Certificate]] =
     Sync[I].blocking(jdkRoots :+ russianTrustedRoot)

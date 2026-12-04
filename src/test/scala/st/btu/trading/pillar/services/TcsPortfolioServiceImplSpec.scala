@@ -177,6 +177,35 @@ class TcsPortfolioServiceImplSpec extends Specification with CatsEffect {
         }
       }
 
+      "a payment given in units and nano" >> {
+        "is recorded as their exact sum, in the operation and its translation" >> {
+          val fee =
+            buyFee.copy(payment = Some(MoneyValue(currency = "rub", units = -1, nano = -590000000)))
+          for {
+            f <- fixture(reported = List(fee))
+            _ <- f.sync()
+            saved <- f.storage.lastOperation(accountId)
+            shared <- f.shared
+          } yield {
+            saved.map(_.amount) must beSome(BigDecimal("-1.59"))
+            shared.map(_.amount) must_== Vector(BigDecimal("-1.59"))
+          }
+        }
+
+        "is refused when its units and nano differ in sign" >> {
+          val inconsistent =
+            buyFee.copy(payment = Some(MoneyValue(currency = "rub", units = -1, nano = 590000000)))
+          for {
+            f <- fixture(reported = List(inconsistent))
+            result <- f.sync().attempt
+            saved <- f.storage.lastOperation(accountId)
+          } yield {
+            result must beLeft
+            saved must beNone
+          }
+        }
+      }
+
       "replaces an operation stored in progress with the state Tinkoff reports for it now" >> {
         for {
           f <- fixture(

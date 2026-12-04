@@ -285,18 +285,15 @@ object TcsMarketDataSource {
     token: tcs.Token,
     proxy: Option[HttpProxy],
     config: TcsMarketDataConfig
-  )(implicit logs: Logs[I, F], liftFI: Lift[F, I]): Resource[I, TcsMarketDataSource[F]] = {
-    val metadata = TcsGrpc.bearerMetadata(token)
-
+  )(implicit logs: Logs[I, F], liftFI: Lift[F, I]): Resource[I, TcsMarketDataSource[F]] =
     for {
       channel <- TcsGrpc.channel[I](proxy)
       instrumentsStub <- InstrumentsServiceFs2Grpc
-        .clientResource[F, Unit](channel, (_: Unit) => metadata)
+        .clientResource[F, Unit](channel, TcsGrpc.callHeaders(token), TcsGrpc.clientOptions())
         .mapK(liftFI.liftF)
       marketDataStub <- MarketDataServiceFs2Grpc
-        .clientResource[F, Unit](channel, (_: Unit) => metadata)
+        .clientResource[F, Unit](channel, TcsGrpc.callHeaders(token), TcsGrpc.clientOptions())
         .mapK(liftFI.liftF)
       source <- Resource.eval(create[I, F](instrumentsStub, marketDataStub, config))
     } yield source
-  }
 }
