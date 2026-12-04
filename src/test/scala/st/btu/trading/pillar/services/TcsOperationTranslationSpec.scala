@@ -97,8 +97,14 @@ class TcsOperationTranslationSpec extends Specification {
         instrumentType = instrumentType.map(PortfolioInstrumentType(_))
       )
 
+  private val dollarFigi = "BBG0013HGFT4"
+  private val translation = TcsOperationTranslation(Map(Figi(dollarFigi) -> Currency("USD")))
+
   private def translated(op: TcsPortfolioOperation): AccountOperation =
-    TcsOperationTranslation.translate(op)
+    translation.translate(op) match {
+      case List(only) => only
+      case other => throw new AssertionError(s"expected one translation, got $other")
+    }
 
   "TcsOperationTranslation" >> {
     "translate" >> {
@@ -343,6 +349,92 @@ class TcsOperationTranslationSpec extends Specification {
         "is the operation type name as received, a name the library does not know included" >> {
           translated(operation("OPERATION_TYPE_SOME_FUTURE_TYPE")).brokerType must_==
             BrokerOperationType("OPERATION_TYPE_SOME_FUTURE_TYPE")
+        }
+      }
+
+      "a buy or sale of a currency instrument" >> {
+        def trade(
+          operationType: String = "OPERATION_TYPE_BUY",
+          status: String = executed,
+          quantity: Int = 1000,
+          quantityRest: Int = 0,
+          amount: BigDecimal = BigDecimal("-83402.50"),
+          figi: String = dollarFigi
+        ): List[AccountOperation] =
+          translation.translate(
+            operation(
+              operationType,
+              status,
+              quantity,
+              quantityRest,
+              price = BigDecimal("83.4025"),
+              amount = amount,
+              figi = Some(figi),
+              extId = "op-9",
+              instrumentType = Some("currency")
+            )
+          )
+
+        "is a conversion: rubles out by the payment, dollars in by the units bought" >> {
+          trade().map(leg => (leg.ref, leg.kind, leg.amount, leg.currency)) must_== List(
+            (
+              OperationRef("op-9/OPERATION_TYPE_BUY/RUB"),
+              OperationKind.Exchange,
+              BigDecimal("-83402.50"),
+              Currency("RUB")
+            ),
+            (
+              OperationRef("op-9/OPERATION_TYPE_BUY/USD"),
+              OperationKind.Exchange,
+              BigDecimal(1000),
+              Currency("USD")
+            )
+          )
+        }
+
+        "converts the other way for a sale: dollars out, rubles in" >> {
+          trade("OPERATION_TYPE_SELL", quantity = 500, amount = BigDecimal("41700.00"))
+            .map(leg => (leg.amount, leg.currency)) must_== List(
+            (BigDecimal("41700.00"), Currency("RUB")),
+            (BigDecimal(-500), Currency("USD"))
+          )
+        }
+
+        "converts the units executed, 600 of 1000 ordered with 400 unfilled" >> {
+          trade(quantityRest = 400, amount = BigDecimal("-50041.50")).map(_.amount) must_== List(
+            BigDecimal("-50041.50"),
+            BigDecimal(600)
+          )
+        }
+
+        "converts on a card purchase as on a buy" >> {
+          trade("OPERATION_TYPE_BUY_CARD").map(_.kind) must_==
+            List.fill(2)(OperationKind.Exchange)
+        }
+
+        "gives both legs the operation's state and no instrument, price or units" >> {
+          trade(status = "OPERATION_STATE_CANCELED").map(leg =>
+            (leg.state, leg.instrument, leg.price, leg.quantity)
+          ) must_== List.fill(2)((OperationState.Canceled, None, None, BigDecimal(0)))
+        }
+
+        "is a holding of an instrument whose currency the translation does not know" >> {
+          trade(figi = "UNLISTED-CURRENCY").map(leg => (leg.kind, leg.quantity)) must_== List(
+            (OperationKind.Buy, BigDecimal(1000))
+          )
+        }
+
+        "is a holding of an instrument paid for in its own currency" >> {
+          val inDollars = operation(quantity = 10, amount = -10, figi = Some(dollarFigi))
+            .copy(currency = Currency("USD"))
+
+          translated(inDollars).kind must_== OperationKind.Buy
+        }
+
+        "keeps the instrument on a fee charged on the trade" >> {
+          translated(
+            operation("OPERATION_TYPE_BROKER_FEE", amount = -15, figi = Some(dollarFigi))
+          ).instrument must beSome(InstrumentKey(Broker.Tinkoff, BrokerInstrumentId(dollarFigi)))
         }
       }
     }

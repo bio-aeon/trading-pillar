@@ -40,18 +40,27 @@ trait TcsPortfolioOperationStorage[F[_]] {
 ```
 
 Tinkoff's own records, as received. Written by the library, via `TcsPortfolioSyncProcess`, through
-`record`. A `TcsOperationRecord` pairs a Tinkoff operation with its translation into an
-`AccountOperation` (see [`AccountOperationStorage`](#accountoperationstoragef_) below), and
-`record` stores both:
+`record`. A `TcsOperationRecord` pairs a Tinkoff operation with its translations into
+`AccountOperation`s (see [`AccountOperationStorage`](#accountoperationstoragef_) below), and
+`record` stores them together:
 
 - **The operation** is identified by `(accountId, extId, operationType)`. One not stored yet is
   inserted. One stored already has every other field replaced, `id` aside, so a later state of an
   operation overwrites the earlier one: its `status`, its `quantity` and `quantityRest`, its
   payment. The sync fetches an account's operations of the last days again on every run, so a
   record usually arrives for an operation stored already.
-- **The translation** is stored the same way, keyed by `(accountId, ref)`.
-- **Both in one transaction**: a failure leaves neither stored. A relational implementation can
-  group the records of a call into batches and run each batch in one transaction.
+- **The translations** of an operation, one or several, are replaced as a whole. They are the
+  account's operations whose `ref` is the operation's `ref` (`TcsPortfolioOperation.ref`, its id
+  and type joined with a slash, such as `123/OPERATION_TYPE_BUY`), or that followed by a slash and
+  a suffix: `123/OPERATION_TYPE_BUY/RUB` and `123/OPERATION_TYPE_BUY/USD` for the legs of a
+  currency conversion. `record` stores the record's translations, each keyed by
+  `(accountId, ref)`, and removes the operation's stored translations that are not among them, so
+  that a translation the operation no longer produces does not stay: the sync records every stored
+  operation again each time it starts, and the translation of an operation can change.
+  `TcsPortfolioOperation.owns` tells whether a `ref` belongs to an operation.
+- **All in one transaction**: a failure leaves none of it done, neither the operation, nor its
+  translations, nor the removal of the stale ones. A relational implementation can group the
+  records of a call into batches and run each batch in one transaction.
 
 T-Invest warns that an operation's id can change over time, so an operation that comes back under
 a new id is stored again. `protocolVersion` is `TcsFacade.ApiVersion`, the contracts version the

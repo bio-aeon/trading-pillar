@@ -1,6 +1,7 @@
 package st.btu.trading.pillar.models
 
 import cats.Show
+import st.btu.trading.pillar.models.domain.{Currency, Figi}
 
 /** Tinkoff Invest identifier types: `X(value)` wraps a value unchecked and `x.value` unwraps it.
   */
@@ -10,6 +11,13 @@ package object tcs {
     * alike.
     */
   private[pillar] val FuturesInstrumentType: String = "futures"
+
+  /** The currency each of Tinkoff's currency instruments stands for, by FIGI. A buy or sell of a
+    * listed instrument is translated as a conversion into its currency; an instrument not listed,
+    * such as a precious metal Tinkoff also sells as a currency, is translated as a holding.
+    * `BBG0013HGFT4` is USD000UTSTOM, the dollar against the ruble.
+    */
+  val CurrencyInstruments: Map[Figi, Currency] = Map(Figi("BBG0013HGFT4") -> Currency("USD"))
 
   /** A Tinkoff Invest API token, the secret sent as the bearer token of every gRPC call. */
   opaque type Token = String

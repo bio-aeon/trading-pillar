@@ -42,6 +42,7 @@ object Dependencies {
   // Test dependencies
   val specs2Core = "org.specs2" %% "specs2-core" % Versions.specs2
   val specs2Scalacheck = "org.specs2" %% "specs2-scalacheck" % Versions.specs2
-  val catsEffectTestingSpecs2 = "org.typelevel" %% "cats-effect-testing-specs2" % Versions.catsEffectTesting
+  val catsEffectTestingSpecs2 =
+    "org.typelevel" %% "cats-effect-testing-specs2" % Versions.catsEffectTesting
   val catsEffectTestkit = "org.typelevel" %% "cats-effect-testkit" % Versions.catsEffect
 }

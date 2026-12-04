@@ -184,7 +184,9 @@ a day with neither) - this is exactly the `(invested, cashFlow)` pair persisted 
    dividends, buys/sells, deposits/withdrawals, variation margin, the legs of currency exchanges -
    all of them), kept as one running total per operation `currency`, not just the base currency. A
    currency exchange is two `exchange` operations of opposite signs, one per currency, so it moves
-   cash from one total to the other and leaves the position of every instrument as it is.
+   cash from one total to the other and leaves the position of every instrument as it is. Tinkoff's
+   buy or sale of a currency instrument whose currency the translation knows, such as USD000UTSTOM,
+   is one.
 5. **External flows**: the `amount` of `deposit` and `withdrawal` operations, whatever the type the
    broker names them by (Tinkoff's SWIFT, acquiring and multi-currency transfers are deposits and
    withdrawals too), attributed to their own date; `invested` is their running sum, `cashFlow` is

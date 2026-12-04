@@ -103,8 +103,10 @@ object AnalyticsFakes {
     def recordedBatchSizes: IO[List[Int]]
   }
 
-  // `record` upserts as the contract says: an operation by (account, extId, operationType), keeping
-  // the id it was stored under, and a translation by (account, ref).
+  // `record` follows the contract: it upserts an operation by (account, extId, operationType),
+  // keeping the id it was stored under, and replaces the operation's translations as a whole,
+  // upserting each by (account, ref) and removing those of the operation the record no longer
+  // carries.
   def tcsPortfolioOperationStorage(
     operations: List[TcsPortfolioOperation] = List.empty,
     translations: List[AccountOperation] = List.empty
@@ -131,7 +133,7 @@ object AnalyticsFakes {
       def record(records: List[TcsOperationRecord]): IO[Unit] =
         batchSizesRef.update(_ :+ records.size) >>
           operationsRef.update(records.map(_.operation).foldLeft(_)(upsertOperation)) >>
-          translationsRef.update(records.map(_.translation).foldLeft(_)(upsertTranslation))
+          translationsRef.update(records.foldLeft(_)(replaceTranslations))
 
       def operations(
         accountId: AccountId,
@@ -152,6 +154,17 @@ object AnalyticsFakes {
         s.operationType == operation.operationType
     )
     if (at < 0) stored :+ operation else stored.updated(at, operation.copy(id = stored(at).id))
+  }
+
+  private def replaceTranslations(
+    stored: List[AccountOperation],
+    record: TcsOperationRecord
+  ): List[AccountOperation] = {
+    val carried = record.translations.map(_.ref).toSet
+    val kept = stored.filterNot(s =>
+      s.accountId == record.operation.accountId && record.operation.owns(s.ref) && !carried(s.ref)
+    )
+    record.translations.foldLeft(kept)(upsertTranslation)
   }
 
   private def upsertTranslation(

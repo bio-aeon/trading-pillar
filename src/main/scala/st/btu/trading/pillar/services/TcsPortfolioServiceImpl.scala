@@ -33,6 +33,8 @@ final class TcsPortfolioServiceImpl[F[_]: Logging] private (
     extends TcsPortfolioService[F] {
   import TcsPortfolioServiceImpl.*
 
+  private val translation = TcsOperationTranslation(config.currencyInstruments)
+
   def syncOperations(
     interval: FiniteDuration,
     overlap: FiniteDuration,
@@ -57,7 +59,7 @@ final class TcsPortfolioServiceImpl[F[_]: Logging] private (
       tcsOperations <- tcsFacade.operations(actualSince, actualUntil)
       records <- tcsOperations
         .traverse(toDomainOperation(_, accountId))
-        .map(_.sortBy(_.createdAt).map(TcsOperationTranslation.recordOf))
+        .map(_.sortBy(_.createdAt).map(translation.recordOf))
       _ <- info"Received ${records.length} tcs operations"
       _ <- operationStorage.record(records)
     } yield untilWithoutOverlap
@@ -72,7 +74,7 @@ final class TcsPortfolioServiceImpl[F[_]: Logging] private (
         .sortBy(_.createdAt)
         .grouped(RebuildBatchSize)
         .toList
-        .traverse_(batch => operationStorage.record(batch.map(TcsOperationTranslation.recordOf)))
+        .traverse_(batch => operationStorage.record(batch.map(translation.recordOf)))
     } yield ()
 
   private[services] def toDomainOperation(

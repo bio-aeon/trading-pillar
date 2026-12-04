@@ -4,8 +4,8 @@ import st.btu.trading.pillar.models.domain.{AccountId, TcsOperationRecord, TcsPo
 
 import java.time.ZonedDateTime
 
-/** Persisted Tinkoff portfolio operations as received, each recorded together with its translation
-  * into an [[st.btu.trading.pillar.models.domain.AccountOperation]].
+/** Persisted Tinkoff portfolio operations as received, each recorded together with its translations
+  * into [[st.btu.trading.pillar.models.domain.AccountOperation]]s.
   */
 trait TcsPortfolioOperationStorage[F[_]] {
 
@@ -21,11 +21,14 @@ trait TcsPortfolioOperationStorage[F[_]] {
 
   /** Stores each record. An operation not stored yet is inserted. One stored already, under the
     * same account, `extId` and `operationType`, keeps its id and has every other field replaced, so
-    * a later state of an operation overwrites the earlier one. The translation is stored the same
-    * way, keyed by its account and `ref`.
+    * a later state of an operation overwrites the earlier one.
     *
-    * An operation and its translation are stored in the same transaction, so a failure leaves
-    * neither of them stored.
+    * An operation's translations, one or several, are replaced as a whole: each is stored keyed by
+    * its account and `ref`, and the operation's stored translations the record no longer carries,
+    * those whose `ref` the operation `owns`, are removed.
+    *
+    * An operation, its translations and the removal of its stale ones happen in one transaction, so
+    * a failure leaves none of them done.
     */
   def record(records: List[TcsOperationRecord]): F[Unit]
 }

@@ -16,8 +16,9 @@ credentials and user strategies to the applications that consume it.
 Strategies, backtests, alerts and the analytics math don't depend on a broker; the portfolio side
 reads the broker-neutral `AccountOperation`s, and only the operations sync and the instrument
 directory are a broker's own. The Tinkoff sync runs for each Tinkoff account a consumer gives it and
-records every operation as Tinkoff sent it together with its translation into an
-`AccountOperation`. The Interactive Brokers sync does the same for each IB account: it reads the
+records every operation as Tinkoff sent it together with its translations into `AccountOperation`s,
+a purchase or sale of a currency as the two legs of a conversion. The Interactive Brokers sync does
+the same for each IB account: it reads the
 statements of an Activity Flex Query through the Flex Web Service, window by window, and records
 every statement row as IB sent it (`IbkrStatementRow`) with its translation, and then reconciles
 the positions the translations leave with the Open Positions the statement reports, raising a system

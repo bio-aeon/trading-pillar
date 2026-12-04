@@ -36,6 +36,7 @@ class TcsPortfolioServiceImplSpec extends Specification with CatsEffect {
   private implicit val clock: Clock[IO] = McpFakes.clockAt(now)
 
   private val config = TcsPortfolioSyncConfig(initialYearsAgo = 1, rereadWindow = 7.days)
+  private val translation = TcsOperationTranslation(config.currencyInstruments)
 
   // The point a sync that has caught up reached on its last call.
   private val caughtUp = utc(now.minus(10, ChronoUnit.MINUTES))
@@ -210,7 +211,7 @@ class TcsPortfolioServiceImplSpec extends Specification with CatsEffect {
         for {
           f <- fixture(
             stored = List(storedInProgress),
-            translations = List(TcsOperationTranslation.translate(storedInProgress)),
+            translations = translation.translate(storedInProgress),
             reported = List(buy)
           )
           _ <- f.sync()
@@ -344,12 +345,32 @@ class TcsPortfolioServiceImplSpec extends Specification with CatsEffect {
       "replaces a stored translation that no longer matches its operation" >> {
         val deposit =
           AnalyticsFakes.operation(accountId, "OPERATION_TYPE_INPUT", 100, utc(boughtAt))
-        val stale = TcsOperationTranslation.translate(deposit).copy(kind = OperationKind.Other)
+        val stale = translation.translate(deposit).map(_.copy(kind = OperationKind.Other))
         for {
-          f <- fixture(stored = List(deposit), translations = List(stale))
+          f <- fixture(stored = List(deposit), translations = stale)
           _ <- f.service.rebuildTranslations
           shared <- f.shared
         } yield shared.map(_.kind) must_== Vector(OperationKind.Deposit)
+      }
+
+      "replaces a currency purchase stored as a holding with its conversion" >> {
+        val dollars = AnalyticsFakes.operation(
+          accountId,
+          "OPERATION_TYPE_BUY",
+          BigDecimal("-83402.50"),
+          utc(boughtAt),
+          figi = Some("BBG0013HGFT4"),
+          quantity = 1000
+        )
+        val asHolding = TcsOperationTranslation(Map.empty).translate(dollars)
+        for {
+          f <- fixture(stored = List(dollars), translations = asHolding)
+          _ <- f.service.rebuildTranslations
+          shared <- f.shared
+        } yield shared.map(t => (t.kind, t.amount, t.currency)) must_== Vector(
+          (OperationKind.Exchange, BigDecimal("-83402.50"), Currency("RUB")),
+          (OperationKind.Exchange, BigDecimal(1000), Currency("USD"))
+        )
       }
 
       "leaves the stored operations as they are" >> {
