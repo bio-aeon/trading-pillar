@@ -17,8 +17,10 @@ Strategies, backtests, alerts and the analytics math don't depend on a broker; t
 reads the broker-neutral `AccountOperation`s, and only the operations sync and the instrument
 directory are a broker's own. The Tinkoff sync runs for each Tinkoff account a consumer gives it and
 records every operation as Tinkoff sent it together with its translations into `AccountOperation`s,
-a purchase or sale of a currency as the two legs of a conversion. The Interactive Brokers sync does
-the same for each IB account: it reads the
+a purchase or sale of a currency as the two legs of a conversion. Once an account has caught up, the
+sync compares every hour the positions and money its operations leave with what Tinkoff reports,
+raising a system alert while they differ. The Interactive Brokers sync does the same for each IB
+account: it reads the
 statements of an Activity Flex Query through the Flex Web Service, window by window, and records
 every statement row as IB sent it (`IbkrStatementRow`) with its translation, and then reconciles
 the positions the translations leave with the Open Positions the statement reports, raising a system
@@ -92,7 +94,7 @@ Package root `st.btu.trading.pillar`:
 | `alerts` | rules, `AlertEngine`, the `AlertDispatcher` guard chain, channels, live strategy evaluation, `SystemAlerts` |
 | `analytics` | return, performance and risk functions; `portfolio` (valuation, `Holdings`, positions, allocation, rebalancing, performance metrics, periods, snapshots) |
 | `paper`, `tax`, `charts` | paper broker; FIFO tax lots that keep the currency of their cost, carried through corporate actions, with the entered `TransferCost`s of transfers in and no lots for futures, and the annual estimate with its futures result; equity-curve PNG |
-| `services` | sync and command services (`TcsPortfolioService`, `IbkrSyncService` with the pure `IbkrRowTranslation` and `IbkrCorporateActions`, `IbkrReconciler` over the pure `IbkrReconciliation`, `BinanceSyncService` with the pure `BinanceTranslation`, `BinancePrices` and `BinanceInstruments`, `BinanceReconciler` over the pure `BinanceReconciliation`, `HeldInstrumentsService` with its pricing rules `HeldInstrumentPricing` and `IbkrYahooSymbols` and the `RateTickerConfig` of its rate tickers); `commands` (one handler per Telegram command, `CommandHandlers.standard`, `CommandEffect`, `CommandRunner`); `analysis` |
+| `services` | sync and command services (`TcsPortfolioService`, `TcsReconciler` over the pure `TcsReconciliation`, `IbkrSyncService` with the pure `IbkrRowTranslation` and `IbkrCorporateActions`, `IbkrReconciler` over the pure `IbkrReconciliation`, `BinanceSyncService` with the pure `BinanceTranslation`, `BinancePrices` and `BinanceInstruments`, `BinanceReconciler` over the pure `BinanceReconciliation`, `HeldInstrumentsService` with its pricing rules `HeldInstrumentPricing` and `IbkrYahooSymbols` and the `RateTickerConfig` of its rate tickers); `commands` (one handler per Telegram command, `CommandHandlers.standard`, `CommandEffect`, `CommandRunner`); `analysis` |
 | `processes` | long-running fs2 loops: Telegram updates, portfolio sync (Tinkoff and Interactive Brokers, the latter reconciling positions), the Binance records sync, price-history sync (adding held instruments first), analytics |
 | `mcp` | MCP server for AI agents: `McpTools` over the storages, market data sources and command handlers, `McpToolBuilder` (the conventions every tool follows), `McpToolServer`, `McpHttpServer` behind a bearer token, `EffectBridge` |
 | `storages` | persistence ports that consumers implement |

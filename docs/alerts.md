@@ -406,7 +406,9 @@ about *when* to raise anything; that policy lives in the caller.
 | `PriceHistorySyncProcessImpl` | `sync-recovered:<ticker>` | The next `syncSymbol` success for a ticker that previously crossed the failure threshold (tracked in-process, independently of `FailureTracker`'s own per-key count, so it pairs 1:1 with a `sync-failed` that was actually raised) |
 | `PriceHistorySyncProcessImpl` | `process-crashed:price-history-sync` | The loop-level `handleErrorWith` catches an otherwise-uncaught exception from a sync batch |
 | `AlertProcessImpl` | `process-crashed:alerts` | The loop-level `handleErrorWith` catches an otherwise-uncaught exception from an evaluation batch |
-| `TcsPortfolioSyncProcessImpl` | `process-crashed:tcs-portfolio-sync:<accountId>` | The loop-level `handleErrorWith` of one account's loop catches an otherwise-uncaught exception, from the sync or from recording the account's stored operations again at startup. Each account has a loop, and an alert name, of its own |
+| `TcsPortfolioSyncProcessImpl` | `process-crashed:tcs-portfolio-sync:<accountId>` | The loop-level `handleErrorWith` of one account's loop catches an otherwise-uncaught exception, from the sync, from the comparison with what Tinkoff reports, or from recording the account's stored operations again at startup; a failure to read what Tinkoff reports is logged instead. Each account has a loop, and an alert name, of its own |
+| `TcsReconciler` | `tcs-reconciliation:<accountId>` | A comparison of the positions and money the account's executed operations leave with what Tinkoff reports it holds finds differences that the previous comparison found too, and they are not the ones raised last. The body names each position by its ticker and FIGI, and each currency, with both amounts |
+| `TcsReconciler` | `tcs-reconciled:<accountId>` | The first comparison that finds no difference after a `tcs-reconciliation` was raised, once |
 | `IbkrSyncProcessImpl` | `process-crashed:ibkr-sync:<accountId>` | The same for an Interactive Brokers account's loop, whose exceptions come from the sync, from the reconciliation that follows it, or from recording the account's stored statement rows again at startup |
 | `IbkrReconciler` | `ibkr-reconciliation:<accountId>` | The positions the account's recorded operations leave differ from the Open Positions IB reports, and the differences are not the ones raised last. The body names each instrument with its symbol, contract id and both quantities, and never the IB account |
 | `IbkrReconciler` | `ibkr-reconciled:<accountId>` | The first reconciliation that finds the positions equal after an `ibkr-reconciliation` was raised, once |
@@ -421,6 +423,14 @@ about *when* to raise anything; that policy lives in the caller.
 are still there once more. See [`ibkr.md`](ibkr.md#reconciliation) for what it compares.
 `BinanceReconciler` does the same for the balances of a Binance account; see
 [`binance.md`](binance.md#balances-and-the-reconciliation) for what it compares.
+`TcsReconciler` does the same for a Tinkoff account. Once the account has caught up,
+`TcsPortfolioSyncProcessImpl` reads what Tinkoff reports before a run's sync and compares it after,
+every hour: the units of each security and futures contract with the account's positions, and the
+money in each currency with its cash, counting what open orders block as held and only the
+operations that occurred before the read. A futures contract that has expired is left out, and so
+is an option, which Tinkoff reports by an id of its own rather than by FIGI. A
+difference is raised once two consecutive comparisons find it, and none is made while Tinkoff is
+loading the account's limits.
 `BinanceSyncServiceImpl` keeps the records it raised in memory too, so a restart raises the ones
 that still stand once more; see [`binance.md`](binance.md#notes).
 
@@ -429,8 +439,7 @@ that still stand once more; see [`binance.md`](binance.md#notes).
 parameters. `TcsPortfolioSyncProcessImpl.create`/`.resource` instead have a `SystemAlerts[F]`
 overload that defaults it to `SystemAlerts.noop[F]` (a literal default value isn't possible there:
 Scala can't see a method's own context-bound implicits, like the `Async[F]` `SystemAlerts.noop[F]`
-needs, while elaborating a default for an earlier parameter in the same signature) - so existing
-two-argument-fewer call sites keep compiling unchanged.
+needs, while elaborating a default for an earlier parameter in the same signature).
 
 ## Allocation drift alerts
 

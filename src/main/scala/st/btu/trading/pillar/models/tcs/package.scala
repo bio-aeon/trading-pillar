@@ -12,6 +12,9 @@ package object tcs {
     */
   private[pillar] val FuturesInstrumentType: String = "futures"
 
+  /** Tinkoff's instrument type of an option, in an instrument record. */
+  private[pillar] val OptionInstrumentType: String = "option"
+
   /** The currency each of Tinkoff's currency instruments stands for, by FIGI. A buy or sell of a
     * listed instrument is translated as a conversion into its currency; an instrument not listed,
     * such as a precious metal Tinkoff also sells as a currency, is translated as a holding.

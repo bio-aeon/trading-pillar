@@ -1,6 +1,7 @@
 package st.btu.trading.pillar.facades
 
 import ru.tinkoff.piapi.contract.v1.operations.OperationItem
+import st.btu.trading.pillar.models.tcs.TcsPositions
 
 import java.time.ZonedDateTime
 
@@ -11,6 +12,9 @@ trait TcsFacade[F[_]] {
     * broker's commissions included.
     */
   def operations(since: ZonedDateTime, until: ZonedDateTime): F[List[OperationItem]]
+
+  /** What the account holds now, as Tinkoff reports it. */
+  def positions: F[TcsPositions]
 }
 
 object TcsFacade {

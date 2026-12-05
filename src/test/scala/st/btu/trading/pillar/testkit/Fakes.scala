@@ -5,6 +5,7 @@ import cats.syntax.flatMap.*
 import cats.syntax.functor.*
 import st.btu.trading.pillar.facades.TcsFacade
 import st.btu.trading.pillar.gateways.TgGateway
+import st.btu.trading.pillar.models.tcs.TcsPositions
 import st.btu.trading.pillar.models.tg.{ChatId, InlineButton, Result, Update}
 import ru.tinkoff.piapi.contract.v1.operations.OperationItem
 
@@ -119,6 +120,8 @@ object Fakes {
             !dated.isBefore(since.toInstant) && !dated.isAfter(until.toInstant)
           }
         })
+
+      def positions: IO[TcsPositions] = IO.pure(TcsPositions(Nil, Map.empty, limitsLoading = false))
 
       def report(operations: List[OperationItem]): IO[Unit] = reportedRef.set(operations)
 

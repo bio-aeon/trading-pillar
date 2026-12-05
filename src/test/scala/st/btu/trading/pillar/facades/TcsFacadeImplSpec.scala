@@ -5,8 +5,12 @@ import cats.effect.testing.specs2.CatsEffect
 import com.google.protobuf.timestamp.Timestamp
 import io.grpc.Metadata
 import org.specs2.mutable.Specification
-import ru.tinkoff.piapi.contract.v1.operations.{GetOperationsByCursorResponse, OperationItem}
+import ru.tinkoff.piapi.contract.v1.common.MoneyValue
+import ru.tinkoff.piapi.contract.v1.operations.*
+import st.btu.trading.pillar.models.domain.{Currency, Figi}
+import st.btu.trading.pillar.models.market.Ticker
 import st.btu.trading.pillar.models.tcs
+import st.btu.trading.pillar.models.tcs.TcsPosition
 import st.btu.trading.pillar.testkit.TcsOperationsFakes
 
 class TcsFacadeImplSpec extends Specification with CatsEffect {
@@ -71,6 +75,40 @@ class TcsFacadeImplSpec extends Specification with CatsEffect {
           case List(first, second) => first must not(beTheSameAs(second))
           case other => ko(s"expected two requests, got ${other.size}")
         }
+      }
+    }
+
+    "positionsOf" >> {
+      "counts the units open orders block as held, for securities and futures alike" >> {
+        val response = PositionsResponse(
+          securities = Seq(
+            PositionsSecurities(figi = "BBG004730N88", balance = 7, blocked = 3, ticker = "SBER")
+          ),
+          futures =
+            Seq(PositionsFutures(figi = "FUTSI0326000", balance = 1, blocked = 1, ticker = "SiH6"))
+        )
+        TcsFacadeImpl.positionsOf(response).instruments must_== List(
+          TcsPosition(Figi("BBG004730N88"), Some(Ticker("SBER")), 10),
+          TcsPosition(Figi("FUTSI0326000"), Some(Ticker("SiH6")), 2)
+        )
+      }
+
+      "counts the money open orders block as held, exactly, per currency" >> {
+        val response = PositionsResponse(
+          money = Seq(MoneyValue("rub", 1000, 500000000), MoneyValue("usd", 1, 470000000)),
+          blocked = Seq(MoneyValue("rub", 200, 0))
+        )
+        TcsFacadeImpl.positionsOf(response).money must_== Map(
+          Currency("RUB") -> BigDecimal("1200.5"),
+          Currency("USD") -> BigDecimal("1.47")
+        )
+      }
+
+      "gives no ticker to an instrument Tinkoff names none for" >> {
+        val response = PositionsResponse(securities =
+          Seq(PositionsSecurities(figi = "TCS00A0JPP37", balance = 4))
+        )
+        TcsFacadeImpl.positionsOf(response).instruments.map(_.ticker) must_== List(None)
       }
     }
   }

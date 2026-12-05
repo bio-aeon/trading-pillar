@@ -14,6 +14,7 @@ import st.btu.trading.pillar.data.ProcessContext
 import st.btu.trading.pillar.facades.TcsFacade
 import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.market.Prices
+import st.btu.trading.pillar.models.tcs.TcsPositions
 import st.btu.trading.pillar.storages.TcsPortfolioOperationStorage
 import tofu.WithContext
 import tofu.kernel.types.Throws
@@ -76,6 +77,8 @@ final class TcsPortfolioServiceImpl[F[_]: Logging] private (
         .toList
         .traverse_(batch => operationStorage.record(batch.map(translation.recordOf)))
     } yield ()
+
+  def positions: F[TcsPositions] = tcsFacade.positions
 
   private[services] def toDomainOperation(
     tcsOperation: OperationItem,

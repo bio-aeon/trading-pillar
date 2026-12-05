@@ -1,10 +1,12 @@
 package st.btu.trading.pillar.services
 
+import st.btu.trading.pillar.models.tcs.TcsPositions
+
 import java.time.ZonedDateTime
 import scala.concurrent.duration.FiniteDuration
 
-/** Brings the stored operations of one Tinkoff account up to date. The account is the one in the
-  * `ProcessContext` of the call.
+/** Brings the stored operations of one Tinkoff account up to date, and reads what the account
+  * holds. The account is the one in the `ProcessContext` of a call that records operations.
   */
 trait TcsPortfolioService[F[_]] {
 
@@ -34,4 +36,7 @@ trait TcsPortfolioService[F[_]] {
     * translations up to date after a change to how operations are translated.
     */
   def rebuildTranslations: F[Unit]
+
+  /** What the account holds now, as Tinkoff reports it. */
+  def positions: F[TcsPositions]
 }

@@ -236,8 +236,8 @@ An account's operations in terms shared by every broker. Read-only: each broker'
 records its operations together with their translations, so for Tinkoff the translations are
 written by `TcsPortfolioOperationStorage.record`, for Interactive Brokers by
 `IbkrStatementStorage.record` and for Binance by `BinanceRecordStorage.record`. The valuation, the
-tax services, `/export`, the held instruments service and the reconciliation of Interactive Brokers
-positions read this port, and nothing else, for an account's operations: only executed operations
+tax services, `/export`, the held instruments service and the reconciliations of Interactive Brokers,
+Binance and Tinkoff accounts read this port, and nothing else, for an account's operations: only executed operations
 count towards positions, cash and tax, and `/export operations` lists the operations of every
 state.
 
@@ -420,7 +420,8 @@ fetches again once a day and stores with `upsert` - see
 has no lookup call: the statement sync writes the instruments each statement describes with
 `upsert`, and a `StoredInstrumentDirectory` answers from `find` alone. The reconciliation of an
 Interactive Brokers account's positions reads `find` too, for the symbol of a contract that IB does
-not report. Binance has no lookup of a coin by its code either: the sync writes a record for each
+not report, and so does that of a Tinkoff account, for an instrument's ticker and whether a futures
+contract has expired. Binance has no lookup of a coin by its code either: the sync writes a record for each
 coin its translations name, and `StoredInstrumentDirectory` answers from `find` alone. The
 `broker` is stored as the `value` of a `Broker`, and the `instrument.id` is the broker's own, a
 FIGI for Tinkoff, a contract id for Interactive Brokers and an asset code, such as `BTC`, for

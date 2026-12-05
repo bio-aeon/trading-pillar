@@ -7,15 +7,16 @@ import cats.syntax.flatMap.*
 import cats.syntax.functor.*
 import org.specs2.mutable.Specification
 import st.btu.trading.pillar.data.ProcessContext
-import st.btu.trading.pillar.models.domain.AccountId
+import st.btu.trading.pillar.models.domain.{AccountId, Currency}
+import st.btu.trading.pillar.models.tcs.TcsPositions
 import st.btu.trading.pillar.processes.TcsPortfolioSyncProcessImpl.AccountSync
-import st.btu.trading.pillar.services.TcsPortfolioService
+import st.btu.trading.pillar.services.{TcsPortfolioService, TcsReconciler}
 import st.btu.trading.pillar.testkit.AlertFakes.FakeSystemAlerts
 import st.btu.trading.pillar.testkit.MarketDataFakes.delayForIO
-import st.btu.trading.pillar.testkit.{AlertFakes, MarketDataFakes}
+import st.btu.trading.pillar.testkit.{AlertFakes, AnalyticsFakes, MarketDataFakes}
 import tofu.WithLocal
 import tofu.generate.GenUUID
-import tofu.logging.Logging
+import tofu.logging.{Logging, Logs}
 
 import java.time.{ZoneOffset, ZonedDateTime}
 import scala.concurrent.duration.*
@@ -36,11 +37,17 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
 
   private val startOfSync = ZonedDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC)
 
+  private val nothingHeld = TcsPositions(Nil, Map.empty, limitsLoading = false)
+
+  private val reachNow =
+    (_: Option[ZonedDateTime]) => IO.realTimeInstant.map(_.atZone(ZoneOffset.UTC))
+
   // What a service was asked to do: by which account's service, in the context of which account
   // and trace id, and what.
   private enum Request {
     case Rebuild
     case Sync(from: Option[ZonedDateTime])
+    case Positions
   }
 
   private final case class Call(
@@ -56,14 +63,16 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
     alerts: FakeSystemAlerts
   ) {
 
-    // A service that records its calls, then does `rebuild` or `sync`. A sync reaches the point
-    // `reach` gives for the one it began from: by default a day after it, long before now.
+    // A service that records its calls, then does `rebuild` or `sync`, or answers with `reported`.
+    // A sync reaches the point `reach` gives for the one it began from: by default a day after it,
+    // long before now.
     def service(
       owner: AccountId,
       rebuild: IO[Unit] = IO.unit,
       sync: IO[Unit] = IO.unit,
       reach: Option[ZonedDateTime] => IO[ZonedDateTime] = from =>
-        IO.pure(from.fold(startOfSync)(_.plusDays(1)))
+        IO.pure(from.fold(startOfSync)(_.plusDays(1))),
+      reported: IO[TcsPositions] = IO.pure(nothingHeld)
     ): AccountSync[IO] =
       AccountSync(
         owner,
@@ -76,6 +85,8 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
             record(owner, Request.Sync(lastDt)) >> sync >> reach(lastDt)
 
           def rebuildTranslations: IO[Unit] = record(owner, Request.Rebuild) >> rebuild
+
+          def positions: IO[TcsPositions] = record(owner, Request.Positions) >> reported
         }
       )
 
@@ -93,31 +104,42 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
     def syncTraceIdsOf(owner: AccountId): IO[List[String]] =
       calls.get.map(_.collect { case Call(`owner`, _, traceId, Request.Sync(_)) => traceId })
 
-    // Runs the process over `accounts`, syncing every `interval` once caught up, until `enough`
-    // holds, or until it ends by itself. The spec fails if neither happens within `Patience`.
+    def positionReadsOf(owner: AccountId): IO[Int] =
+      callsOf(owner).map(_.count(_ == Request.Positions))
+
+    // Runs the process over `accounts`, syncing every `interval` once caught up and comparing with
+    // Tinkoff every `reconcileInterval`, until `enough` holds, or until it ends by itself. The spec
+    // fails if neither happens within `Patience`. Nothing is recorded for the comparison to read.
     def run(
       accounts: List[AccountSync[IO]],
       enough: IO[Boolean] = IO.pure(false),
-      interval: FiniteDuration = FastInterval
+      interval: FiniteDuration = FastInterval,
+      reconcileInterval: FiniteDuration = SlowInterval
     ): IO[Unit] = {
       implicit val withLocal: WithLocal[IO, ProcessContext] = local
       implicit val genUUID: GenUUID[IO] = GenUUID.syncGenUUID[IO]
       implicit val logging: Logging[IO] =
         Logging.Make.plain[IO].forService[TcsPortfolioSyncProcess[IO]]
+      implicit val logs: Logs[IO, IO] = Logs.const[IO, IO](logging)
       def untilEnough: IO[Unit] = enough.ifM(IO.unit, IO.sleep(PollEvery) >> untilEnough)
-      IO.race(
-        new TcsPortfolioSyncProcessImpl[IO](
+      val running = for {
+        operations <- AnalyticsFakes.accountOperationStorage(Nil)
+        instruments <- MarketDataFakes.brokerInstrumentStorage()
+        reconciler <- TcsReconciler.create[IO, IO](operations, instruments, alerts)
+        process = new TcsPortfolioSyncProcessImpl[IO](
           accounts,
+          reconciler,
           alerts,
           interval,
-          FastPause
-        ).run.compile.drain,
-        untilEnough
-      ).void
-        .timeoutTo(
-          Patience,
-          IO.raiseError(new AssertionError(s"the process did not have enough within $Patience"))
+          FastPause,
+          reconcileInterval
         )
+        _ <- IO.race(process.run.compile.drain, untilEnough)
+      } yield ()
+      running.timeoutTo(
+        Patience,
+        IO.raiseError(new AssertionError(s"the process did not have enough within $Patience"))
+      )
     }
   }
 
@@ -209,17 +231,102 @@ class TcsPortfolioSyncProcessImplSpec extends Specification with CatsEffect {
 
       "once a sync reaches the present" >> {
         "waits the interval before syncing again" >> {
-          val reachNow =
-            (_: Option[ZonedDateTime]) => IO.realTimeInstant.map(_.atZone(ZoneOffset.UTC))
           for {
             h <- harness
             _ <- h.run(
               List(h.service(first, reach = reachNow)),
-              enough = IO.sleep(QuietPeriod).as(true),
+              enough = h
+                .syncsOf(first)
+                .flatMap(syncs =>
+                  if (syncs >= 1) IO.sleep(QuietPeriod).as(true) else IO.pure(false)
+                ),
               interval = SlowInterval
             )
             syncs <- h.syncsOf(first)
           } yield syncs must_== 1
+        }
+      }
+
+      "comparing what an account recorded with what Tinkoff reports" >> {
+        "reads Tinkoff's figures before the run's sync, once the account has caught up" >> {
+          for {
+            h <- harness
+            _ <- h.run(
+              List(h.service(first, reach = reachNow)),
+              enough = h.syncsOf(first).map(_ >= 3)
+            )
+            requests <- h.callsOf(first)
+          } yield requests.take(4) must beLike {
+            case List(
+                  Request.Rebuild,
+                  Request.Sync(None),
+                  Request.Positions,
+                  Request.Sync(Some(_))
+                ) =>
+              ok
+          }
+        }
+
+        "reads Tinkoff's figures at most once per reconcile interval" >> {
+          for {
+            h <- harness
+            _ <- h.run(
+              List(h.service(first, reach = reachNow)),
+              enough = h.syncsOf(first).map(_ >= 4)
+            )
+            reads <- h.positionReadsOf(first)
+          } yield reads must_== 1
+        }
+
+        "reads Tinkoff's figures again at the next run while Tinkoff is loading the account's limits" >> {
+          for {
+            h <- harness
+            answers <- Ref.of[IO, List[Boolean]](List(true))
+            loadingFirst = answers
+              .modify(pending => (pending.drop(1), pending.headOption.getOrElse(false)))
+              .map(loading => nothingHeld.copy(limitsLoading = loading))
+            _ <- h.run(
+              List(h.service(first, reach = reachNow, reported = loadingFirst)),
+              enough = h.syncsOf(first).map(_ >= 4)
+            )
+            reads <- h.positionReadsOf(first)
+          } yield reads must_== 2
+        }
+
+        "reads none while the account is behind" >> {
+          for {
+            h <- harness
+            _ <- h.run(List(h.service(first)), enough = h.syncsOf(first).map(_ >= 4))
+            reads <- h.positionReadsOf(first)
+          } yield reads must_== 0
+        }
+
+        "keeps syncing when reading Tinkoff's figures fails, and reads them again only after the interval" >> {
+          for {
+            h <- harness
+            _ <- h.run(
+              List(h.service(first, reach = reachNow, reported = IO.raiseError(boom))),
+              enough = h.syncsOf(first).map(_ >= 4)
+            )
+            reads <- h.positionReadsOf(first)
+            raised <- h.alerts.raised
+          } yield {
+            reads must_== 1
+            raised must beEmpty
+          }
+        }
+
+        "raises the reconciliation alert once two comparisons find the same difference" >> {
+          val rubles = nothingHeld.copy(money = Map(Currency("RUB") -> BigDecimal(100)))
+          for {
+            h <- harness
+            _ <- h.run(
+              List(h.service(first, reach = reachNow, reported = IO.pure(rubles))),
+              enough = h.alerts.raised.map(_.nonEmpty),
+              reconcileInterval = FastInterval
+            )
+            raised <- h.alerts.raised
+          } yield raised.map(_.name) must_== List("tcs-reconciliation:1")
         }
       }
 

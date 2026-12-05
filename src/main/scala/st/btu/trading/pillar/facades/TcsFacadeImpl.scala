@@ -7,11 +7,9 @@ import cats.syntax.option.*
 import cats.syntax.show.*
 import com.google.protobuf.timestamp.Timestamp
 import io.grpc.Metadata
-import ru.tinkoff.piapi.contract.v1.operations.{
-  GetOperationsByCursorRequest,
-  OperationItem,
-  OperationsServiceFs2Grpc
-}
+import ru.tinkoff.piapi.contract.v1.operations.*
+import st.btu.trading.pillar.models.domain.{Currency, Figi}
+import st.btu.trading.pillar.models.market.{Prices, Ticker}
 import st.btu.trading.pillar.models.{HttpProxy, tcs}
 import tofu.lift.Lift
 import tofu.logging.{Logging, Logs}
@@ -32,6 +30,14 @@ final class TcsFacadeImpl[F[_]: Monad: Logging] private (
       zonedDtToTimestamp(since),
       zonedDtToTimestamp(until)
     )
+
+  def positions: F[tcs.TcsPositions] =
+    operationsGrpc
+      .getPositions(
+        PositionsRequest(accountId = brokerAccountId.show),
+        TcsGrpc.bearerMetadata(token)
+      )
+      .map(TcsFacadeImpl.positionsOf)
 
   private def zonedDtToTimestamp(dt: ZonedDateTime): Timestamp = {
     val i = dt.toInstant
@@ -67,6 +73,25 @@ object TcsFacadeImpl {
           Either.cond(!page.hasNext, all.toList, (page.nextCursor.some, all))
         }
     }
+
+  // What open orders block is still held, in units and in money alike.
+  private[facades] def positionsOf(response: PositionsResponse): tcs.TcsPositions =
+    tcs.TcsPositions(
+      instruments = response.securities
+        .map(held => position(held.figi, held.ticker, held.balance + held.blocked))
+        .toList ++
+        response.futures
+          .map(held => position(held.figi, held.ticker, held.balance + held.blocked))
+          .toList,
+      money = (response.money ++ response.blocked)
+        .groupMapReduce(money => Currency(money.currency))(money =>
+          Prices.fromUnitsNano(money.units, money.nano)
+        )(_ + _),
+      limitsLoading = response.limitsLoadingInProgress
+    )
+
+  private def position(figi: String, ticker: String, units: Long): tcs.TcsPosition =
+    tcs.TcsPosition(Figi(figi), Option(ticker).filter(_.nonEmpty).map(Ticker(_)), BigDecimal(units))
 
   /** Wires a `TcsFacade` authenticated as `brokerAccountId`, holding the gRPC channel open for the
     * resource's lifetime. The channel goes through `proxy` when one is given, directly otherwise.
