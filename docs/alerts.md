@@ -366,11 +366,14 @@ to the per-symbol/per-strategy alerts above. `SystemAlerts`/`SystemAlertsImpl` a
 respectively (trait, impl and `create`/`noop` factory together in one file each):
 
 ```scala
-trait SystemAlerts[F[_]] { def raise(name: String, title: String, body: String): F[Unit] }
+trait SystemAlerts[F[_]] {
+  def raise(name: String, title: String, body: String): F[Unit]
+  def resolve(name: String): F[Unit]   // the condition the alert `name` told of has cleared
+}
 object SystemAlerts { def noop[F[_]: Applicative]: SystemAlerts[F] }
 
 object SystemAlertsImpl {
-  def create[I[_]: Functor, F[_]: Monad: Clock](
+  def create[I[_]: Sync, F[_]: Sync](
     dispatcher: AlertDispatcher[F],
     channels: List[String],
     policy: DeliveryPolicy = DeliveryPolicy()   // cooldown 1h, no quiet hours (irrelevant: bypassed anyway)
@@ -394,6 +397,19 @@ cooldown, dedup, daily cap) **except** quiet hours, which `AlertDispatcherImpl` 
 implementation (for callers, like `TcsPortfolioSyncProcessImpl`, where a consumer hasn't wired one
 up); it never dispatches anything.
 
+`resolve(name)` tells that the condition the alert `name` told of has cleared. `SystemAlertsImpl`
+keeps the open alerts in memory, each from the first raise of its name since it last cleared, with
+that instant, its title and whether any raise of it was delivered. Resolving one that was delivered
+sends the notice `resolved:<name>` (rule key `system:resolved:<name>`), titled `Resolved: <the
+alert's title>`, with a body such as `First raised at 2026-12-05T22:00:13Z and resolved at
+2026-12-05T22:04:02Z, after 3 minutes.`: both instants in UTC, to the second, and the days, hours
+and minutes between. Resolving an alert none of whose raises was delivered, such as one the cooldown
+held back, or a name that is not open, sends nothing. The notice is dispatched with no cooldown, so
+an earlier notice never holds back the notice of a later delivered alert, while mute still applies;
+a notice that no channel could deliver (`delivery_failed`), or whose dispatch failed, leaves its
+alert open, so the next `resolve` tries again. A restart forgets the open alerts, so no notice
+follows an alert raised before it.
+
 `FailureTrackerImpl` is a plain `Ref[F, Map[String, Int]]`-backed consecutive-failure counter,
 in-memory only (resets on process restart, not shared across process instances) - it has no opinion
 about *when* to raise anything; that policy lives in the caller.
@@ -403,24 +419,31 @@ about *when* to raise anything; that policy lives in the caller.
 | Raised by | `name` | When |
 |---|---|---|
 | `PriceHistorySyncProcessImpl` | `sync-failed:<ticker>` | The 3rd consecutive `syncSymbol` failure for that ticker (`FailureTracker.failed` reaches exactly 3) - raised once, not on every failure past the 3rd |
-| `PriceHistorySyncProcessImpl` | `sync-recovered:<ticker>` | The next `syncSymbol` success for a ticker that previously crossed the failure threshold (tracked in-process, independently of `FailureTracker`'s own per-key count, so it pairs 1:1 with a `sync-failed` that was actually raised) |
 | `PriceHistorySyncProcessImpl` | `process-crashed:price-history-sync` | The loop-level `handleErrorWith` catches an otherwise-uncaught exception from a sync batch |
 | `AlertProcessImpl` | `process-crashed:alerts` | The loop-level `handleErrorWith` catches an otherwise-uncaught exception from an evaluation batch |
 | `TcsPortfolioSyncProcessImpl` | `process-crashed:tcs-portfolio-sync:<accountId>` | The loop-level `handleErrorWith` of one account's loop catches an otherwise-uncaught exception, from the sync, from the comparison with what Tinkoff reports, or from recording the account's stored operations again at startup; a failure to read what Tinkoff reports is logged instead. Each account has a loop, and an alert name, of its own |
 | `TcsReconciler` | `tcs-reconciliation:<accountId>` | A comparison of the positions and money the account's executed operations leave with what Tinkoff reports it holds finds differences that the previous comparison found too, and they are not the ones raised last. The body names each position by its ticker and FIGI, and each currency, with both amounts |
-| `TcsReconciler` | `tcs-reconciled:<accountId>` | The first comparison that finds no difference after a `tcs-reconciliation` was raised, once |
 | `IbkrSyncProcessImpl` | `process-crashed:ibkr-sync:<accountId>` | The same for an Interactive Brokers account's loop, whose exceptions come from the sync, from the reconciliation that follows it, or from recording the account's stored statement rows again at startup |
 | `IbkrReconciler` | `ibkr-reconciliation:<accountId>` | The positions the account's recorded operations leave differ from the Open Positions IB reports, and the differences are not the ones raised last. The body names each instrument with its symbol, contract id and both quantities, and never the IB account |
-| `IbkrReconciler` | `ibkr-reconciled:<accountId>` | The first reconciliation that finds the positions equal after an `ibkr-reconciliation` was raised, once |
 | `IbkrSyncServiceImpl` | `ibkr-corporate-actions:<accountId>` | After the sync of a window with corporate actions, or the rebuild of an account's translations, recorded a corporate action that the library could not read for certain, and the alert has not told of it yet: one that is not interpreted, read by the shape of its legs, a stock dividend without a value, or a spin-off whose parent was not found. The body names each action's id, type and date, IB's description and what the bot did with it, and never the IB account |
 | `BinanceSyncProcessImpl` | `process-crashed:binance-sync:<accountId>` | The same for a Binance account's loop, whose exceptions come from the sync, among them a key that can do more than read or that Binance refuses, or from recording the account's stored records again at startup |
 | `BinanceSyncServiceImpl` | `binance-unvalued:<accountId>` | A run or the rebuild of an account's translations recorded a record that no one-minute bar could value, and the alert has not told of it yet: a trade or a Convert between two coins that becomes a conversion carrying its cost, or a commission or a network fee paid in a coin that leaves at its cost. The body names each record by its `ref`, and never the key |
 | `BinanceReconciler` | `binance-reconciliation:<accountId>` | After a run recorded what it read, the balances of the account's spot and funding wallet differ from what its executed operations leave, and the differences are not the ones raised last. The body names each asset with the amount recorded and the amount Binance reports, in plain digits, and the instant the balances were read, and never the key |
-| `BinanceReconciler` | `binance-reconciled:<accountId>` | The first comparison that finds the balances equal after a `binance-reconciliation` was raised, once |
 
-`IbkrReconciler` keeps the differences it last raised for each account in memory, as
-`PriceHistorySyncProcessImpl` keeps its `sync-failed` state, so a restart raises the differences that
-are still there once more. See [`ibkr.md`](ibkr.md#reconciliation) for what it compares.
+### Hooks that resolve System alerts
+
+| Resolved by | `name` | When |
+|---|---|---|
+| `ProcessLoop`, the loop of every process above | `process-crashed:<name>` | Every run of the loop that succeeds |
+| `PriceHistorySyncProcessImpl` | `sync-failed:<ticker>` | Every successful `syncSymbol` of the ticker |
+| `TcsReconciler`, `IbkrReconciler`, `BinanceReconciler` | `tcs-reconciliation:<accountId>`, `ibkr-reconciliation:<accountId>`, `binance-reconciliation:<accountId>` | Every comparison that finds no difference |
+
+`ibkr-corporate-actions` and `binance-unvalued` tell of records that need a look rather than of a
+condition that clears, and are never resolved.
+
+`IbkrReconciler` keeps the differences it last raised for each account in memory, so a restart
+raises the differences that are still there once more. See [`ibkr.md`](ibkr.md#reconciliation)
+for what it compares.
 `BinanceReconciler` does the same for the balances of a Binance account; see
 [`binance.md`](binance.md#balances-and-the-reconciliation) for what it compares.
 `TcsReconciler` does the same for a Tinkoff account. Once the account has caught up,

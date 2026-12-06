@@ -1,7 +1,7 @@
 package st.btu.trading.pillar.processes
 
-import cats.Applicative
-import cats.effect.{Async, Ref, Sync, Temporal}
+import cats.effect.Temporal
+import cats.{Applicative, Functor}
 import cats.syntax.applicativeError.*
 import cats.syntax.flatMap.*
 import cats.syntax.functor.*
@@ -31,13 +31,11 @@ final class PriceHistorySyncProcessImpl[F[_]: Temporal: Logging: GenUUID](
   syncService: PriceHistorySyncService[F],
   config: PriceHistorySyncConfig,
   systemAlerts: SystemAlerts[F],
-  failureTracker: FailureTracker[F],
-  // Tickers for which sync-failed has been raised and not yet followed by sync-recovered.
-  alertingRef: Ref[F, Set[Ticker]]
+  failureTracker: FailureTracker[F]
 )(implicit WL: WithLocal[F, ProcessContext])
     extends PriceHistorySyncProcess[F] {
 
-  import PriceHistorySyncProcessImpl.FailureThreshold
+  import PriceHistorySyncProcessImpl.{FailedAlert, FailureThreshold}
 
   def run: Stream[F, Unit] =
     ProcessLoop.restarting("price-history-sync", config.interval, systemAlerts)(runBatch)
@@ -83,28 +81,16 @@ final class PriceHistorySyncProcessImpl[F[_]: Temporal: Logging: GenUUID](
   private def onFailure(ticker: Ticker): F[Unit] =
     failureTracker.failed(ticker.value).flatMap { count =>
       Applicative[F].whenA(count == FailureThreshold)(
-        alertingRef.update(_ + ticker) >>
-          systemAlerts.raise(
-            s"sync-failed:${ticker.value}",
-            s"Price sync failing: ${ticker.value}",
-            s"$FailureThreshold consecutive price-history sync failures for ${ticker.value}"
-          )
+        systemAlerts.raise(
+          s"$FailedAlert:${ticker.value}",
+          s"Price sync failing: ${ticker.value}",
+          s"$FailureThreshold consecutive price-history sync failures for ${ticker.value}"
+        )
       )
     }
 
   private def onSuccess(ticker: Ticker): F[Unit] =
-    failureTracker.succeeded(ticker.value) >>
-      alertingRef
-        .modify(current => (current - ticker, current.contains(ticker)))
-        .flatMap { wasAlerting =>
-          Applicative[F].whenA(wasAlerting)(
-            systemAlerts.raise(
-              s"sync-recovered:${ticker.value}",
-              s"Price sync recovered: ${ticker.value}",
-              s"Sync for ${ticker.value} succeeded after $FailureThreshold+ consecutive failures"
-            )
-          )
-        }
+    failureTracker.succeeded(ticker.value) >> systemAlerts.resolve(s"$FailedAlert:${ticker.value}")
 
 }
 
@@ -112,13 +98,13 @@ object PriceHistorySyncProcessImpl {
 
   val FailureThreshold = 3
 
-  // F needs Async (not just Temporal) here, purely to allocate the alertingRef Ref during
-  // construction; the class itself (and everything it does per tick) only ever needs Temporal.
+  private val FailedAlert = "sync-failed"
+
   /** Wires the price-history sync process backed by the given watchlist and sync service. Each
     * cycle starts by adding the instruments the accounts hold to their watchlists, through
     * `heldInstruments`.
     */
-  def create[I[_]: Sync, F[_]: Async: GenUUID](
+  def create[I[_]: Functor, F[_]: Temporal: GenUUID](
     watchlist: WatchlistStorage[F],
     heldInstruments: HeldInstrumentsService[F],
     syncService: PriceHistorySyncService[F],
@@ -129,20 +115,16 @@ object PriceHistorySyncProcessImpl {
     logs: Logs[I, F],
     WL: WithLocal[F, ProcessContext]
   ): I[PriceHistorySyncProcessImpl[F]] =
-    for {
-      alertingRef <- Ref.in[I, F, Set[Ticker]](Set.empty)
-      process <- logs
-        .forService[PriceHistorySyncProcess[F]]
-        .map(implicit log =>
-          new PriceHistorySyncProcessImpl[F](
-            watchlist,
-            heldInstruments,
-            syncService,
-            config,
-            systemAlerts,
-            failureTracker,
-            alertingRef
-          )
+    logs
+      .forService[PriceHistorySyncProcess[F]]
+      .map(implicit log =>
+        new PriceHistorySyncProcessImpl[F](
+          watchlist,
+          heldInstruments,
+          syncService,
+          config,
+          systemAlerts,
+          failureTracker
         )
-    } yield process
+      )
 }

@@ -10,6 +10,7 @@ import st.btu.trading.pillar.data.{ProcessContext, TraceIds, UtcClock}
 import st.btu.trading.pillar.gateways.MarketDataSources
 import st.btu.trading.pillar.models.market.{MarketDataError, Quote, Source, Ticker}
 import st.btu.trading.pillar.paper.PaperBroker
+import st.btu.trading.pillar.processes.ProcessLoop
 import st.btu.trading.pillar.storages.{
   AlertRuleStorage,
   PriceHistoryStorage,
@@ -41,24 +42,8 @@ final class AlertProcessImpl[F[_]: Temporal: Logging: GenUUID](
 )(implicit WL: WithLocal[F, ProcessContext])
     extends AlertProcess[F] {
 
-  def run: Stream[F, Unit] = tick
-
-  private def tick: Stream[F, Unit] =
-    Stream
-      .eval(runBatch)
-      .flatMap(_ => Stream.sleep(config.pollInterval))
-      .repeat
-      .handleErrorWith { e =>
-        Stream.eval(
-          errorCause"Alert process loop failure" (e) >>
-            systemAlerts.raise(
-              "process-crashed:alerts",
-              "Alert process crashed",
-              s"Loop failure: ${Option(e.getMessage).getOrElse(e.toString)}"
-            )
-        ) >>
-          Stream.sleep(config.pollInterval) >> tick
-      }
+  def run: Stream[F, Unit] =
+    ProcessLoop.restarting("alerts", config.pollInterval, systemAlerts)(runBatch)
 
   private def runBatch: F[Unit] =
     for {

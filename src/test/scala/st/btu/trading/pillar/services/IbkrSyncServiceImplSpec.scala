@@ -920,6 +920,8 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
                       if (n == 0) IO.raiseError(new RuntimeException("alert channel down"))
                       else recorded.raise(name, title, body)
                     )
+
+                def resolve(name: String): IO[Unit] = recorded.resolve(name)
               }
             f <- fixture(oneWindow, respond = respondWith(unknown), alerting = flaky)
             first <- f.service.sync.attempt

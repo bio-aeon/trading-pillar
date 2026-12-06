@@ -9,11 +9,6 @@ import tofu.syntax.logging.*
 
 import scala.concurrent.duration.FiniteDuration
 
-// Shared self-restarting loop shape for AnalyticsProcessImpl/PriceHistorySyncProcessImpl/
-// TcsPortfolioSyncProcessImpl: run `body`, sleep `backoff`, repeat forever. An uncaught error from
-// `body` is logged and raised as a "process-crashed:$name" SystemAlerts.raise, then - after the
-// same `backoff` sleep - the whole loop restarts from scratch, so one crash delays the next
-// attempt by one backoff rather than ending the process.
 private[pillar] object ProcessLoop {
 
   def restarting[F[_]: Temporal: Logging](
@@ -21,16 +16,17 @@ private[pillar] object ProcessLoop {
     backoff: FiniteDuration,
     systemAlerts: SystemAlerts[F]
   )(body: F[Unit]): Stream[F, Unit] = {
+    val crashedAlert = s"process-crashed:$name"
     def tick: Stream[F, Unit] =
       Stream
-        .eval(body)
+        .eval(body >> systemAlerts.resolve(crashedAlert))
         .flatMap(_ => Stream.sleep(backoff))
         .repeat
         .handleErrorWith { e =>
           Stream.eval(
             errorCause"${displayName(name)} process loop failure" (e) >>
               systemAlerts.raise(
-                s"process-crashed:$name",
+                crashedAlert,
                 s"${displayName(name)} process crashed",
                 s"Loop failure: ${Option(e.getMessage).getOrElse(e.toString)}"
               )

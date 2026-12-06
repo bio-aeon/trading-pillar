@@ -77,6 +77,8 @@ class BinanceReconcilerSpec extends Specification with CatsEffect {
       reconciler.differingCoins(account, balances, listed, at)
 
     def raised: IO[List[RaisedSystemAlert]] = alerts.raised
+
+    def resolved: IO[List[String]] = alerts.resolved
   }
 
   private def fixture(operations: List[AccountOperation] = Nil): IO[Fixture] =
@@ -243,7 +245,6 @@ class BinanceReconcilerSpec extends Specification with CatsEffect {
             raised <- f.raised
           } yield raised.map(_.name) must_== List(
             "binance-reconciliation:1",
-            "binance-reconciled:1",
             "binance-reconciliation:1"
           )
         }
@@ -260,6 +261,8 @@ class BinanceReconcilerSpec extends Specification with CatsEffect {
                     if (n == 0) IO.raiseError(new RuntimeException("alert channel down"))
                     else recorded.raise(name, title, body)
                   )
+
+              def resolve(name: String): IO[Unit] = recorded.resolve(name)
             }
             reconciler <- reconcilerOver(List(moved("BTC", 1)), flaky)
             first <- reconciler.reconcile(accountId, reported("BTC" -> 2), listed, asOf).attempt
@@ -286,22 +289,14 @@ class BinanceReconcilerSpec extends Specification with CatsEffect {
       }
 
       "the all-clear" >> {
-        "is raised as binance-reconciled:<account id> once the differences clear, and only once" >> {
+        "resolves the difference alert at every comparison that finds the balances equal" >> {
           for {
             f <- fixture(List(moved("BTC", 1)))
             _ <- f.reconcile(reported("BTC" -> 2))
             _ <- f.reconcile(reported("BTC" -> 1))
             _ <- f.reconcile(reported("BTC" -> 1))
-            raised <- f.raised
-          } yield {
-            raised.map(_.name) must_== List("binance-reconciliation:1", "binance-reconciled:1")
-            raised.last must_== RaisedSystemAlert(
-              "binance-reconciled:1",
-              "Binance balances match: account 1",
-              "Recorded balances of account 1 match the balances Binance reports as of " +
-                "2026-03-10T12:00:00Z."
-            )
-          }
+            resolved <- f.resolved
+          } yield resolved must_== List("binance-reconciliation:1", "binance-reconciliation:1")
         }
       }
     }

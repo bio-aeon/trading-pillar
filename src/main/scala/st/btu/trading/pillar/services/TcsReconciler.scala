@@ -48,8 +48,8 @@ final class TcsReconciler[F[_]: Logging] private (
     * The differences that the previous comparison of the account found as well are raised as the
     * system alert `tcs-reconciliation:<account id>`, naming each position by its ticker and FIGI,
     * and each currency, with the amount recorded and the amount Tinkoff reports, and the instant
-    * `asOf`. The alert is raised again only when those differences change. Once a comparison finds
-    * no difference, `tcs-reconciled:<account id>` follows.
+    * `asOf`. The alert is raised again only when those differences change, and resolved once a
+    * comparison finds no difference.
     */
   def reconcile(accountId: AccountId, reported: TcsPositions, asOf: Instant): F[Unit] =
     for {
@@ -93,14 +93,7 @@ final class TcsReconciler[F[_]: Logging] private (
     confirmed: List[Difference]
   ): F[List[Difference]] =
     if (found.isEmpty)
-      F.whenA(before.nonEmpty)(
-        systemAlerts.raise(
-          s"$MatchedAlert:${accountId.value}",
-          s"Tinkoff holdings match: account ${accountId.value}",
-          s"Recorded positions and money of account ${accountId.value} match what Tinkoff " +
-            s"reports as of $asOf."
-        )
-      ).as(List.empty[Difference])
+      systemAlerts.resolve(s"$DifferentAlert:${accountId.value}").as(List.empty[Difference])
     else if (confirmed.nonEmpty && confirmed != before)
       systemAlerts
         .raise(
@@ -115,7 +108,6 @@ final class TcsReconciler[F[_]: Logging] private (
 object TcsReconciler {
 
   private val DifferentAlert = "tcs-reconciliation"
-  private val MatchedAlert = "tcs-reconciled"
 
   /** What the last comparison of an account found, and the differences raised since. */
   private[services] final case class Comparison(found: List[Difference], raised: List[Difference])

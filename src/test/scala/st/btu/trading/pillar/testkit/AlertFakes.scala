@@ -56,6 +56,44 @@ object AlertFakes {
       }
     }
 
+  // A history that fails every call during an outage and answers like the one above otherwise.
+  trait FakeAlertHistoryStorageWithOutage extends FakeAlertHistoryStorage {
+    def startOutage: IO[Unit]
+    def endOutage: IO[Unit]
+  }
+
+  def alertHistoryStorageWithOutage(): IO[FakeAlertHistoryStorageWithOutage] =
+    for {
+      history <- alertHistoryStorage()
+      down <- Ref.of[IO, Boolean](false)
+    } yield new FakeAlertHistoryStorageWithOutage {
+      private def unlessDown[A](call: IO[A]): IO[A] =
+        down.get.ifM(IO.raiseError(new RuntimeException("alert history outage")), call)
+
+      def lastDelivered(
+        ruleKey: String,
+        ticker: Option[Ticker],
+        kind: AlertKind
+      ): IO[Option[AlertRecord]] =
+        unlessDown(history.lastDelivered(ruleKey, ticker, kind))
+
+      def deliveredCountSince(ruleKey: String, since: ZonedDateTime): IO[Int] =
+        unlessDown(history.deliveredCountSince(ruleKey, since))
+
+      def existsDedup(hash: String, since: ZonedDateTime): IO[Boolean] =
+        unlessDown(history.existsDedup(hash, since))
+
+      def record(r: AlertRecord): IO[Unit] = unlessDown(history.record(r))
+
+      def recent(limit: Int): IO[List[AlertRecord]] = unlessDown(history.recent(limit))
+
+      def all: IO[List[AlertRecord]] = history.all
+
+      def startOutage: IO[Unit] = down.set(true)
+
+      def endOutage: IO[Unit] = down.set(false)
+    }
+
   // --- AlertRuleStorage / StrategyBindingStorage ---
 
   trait FakeAlertRuleStorage extends AlertRuleStorage[IO] {
@@ -199,22 +237,56 @@ object AlertFakes {
       }
     }
 
-  // --- SystemAlerts (fake, used by PriceHistorySyncProcessSpec) ---
+  // A channel that fails every send during an outage and delivers otherwise.
+  trait FakeAlertChannelWithOutage extends FakeAlertChannel {
+    def startOutage: IO[Unit]
+    def endOutage: IO[Unit]
+  }
+
+  def alertChannelWithOutage(channelName: String = "test"): IO[FakeAlertChannelWithOutage] =
+    for {
+      sent <- Ref.of[IO, List[Alert]](List.empty)
+      down <- Ref.of[IO, Boolean](false)
+    } yield new FakeAlertChannelWithOutage {
+      def name: String = channelName
+
+      def send(alert: Alert): IO[Unit] =
+        down.get.ifM(
+          IO.raiseError(new RuntimeException(s"$channelName channel outage")),
+          sent.update(_ :+ alert)
+        )
+
+      def sentAlerts: IO[List[Alert]] = sent.get
+
+      def startOutage: IO[Unit] = down.set(true)
+
+      def endOutage: IO[Unit] = down.set(false)
+    }
+
+  // --- SystemAlerts ---
 
   final case class RaisedSystemAlert(name: String, title: String, body: String)
 
   trait FakeSystemAlerts extends SystemAlerts[IO] {
     def raised: IO[List[RaisedSystemAlert]]
+
+    /** The names `resolve` was called with, oldest first. */
+    def resolved: IO[List[String]]
   }
 
   def systemAlerts(): IO[FakeSystemAlerts] =
-    Ref.of[IO, List[RaisedSystemAlert]](List.empty).map { ref =>
-      new FakeSystemAlerts {
-        def raise(name: String, title: String, body: String): IO[Unit] =
-          ref.update(_ :+ RaisedSystemAlert(name, title, body))
+    for {
+      raisedRef <- Ref.of[IO, List[RaisedSystemAlert]](List.empty)
+      resolvedRef <- Ref.of[IO, List[String]](List.empty)
+    } yield new FakeSystemAlerts {
+      def raise(name: String, title: String, body: String): IO[Unit] =
+        raisedRef.update(_ :+ RaisedSystemAlert(name, title, body))
 
-        def raised: IO[List[RaisedSystemAlert]] = ref.get
-      }
+      def resolve(name: String): IO[Unit] = resolvedRef.update(_ :+ name)
+
+      def raised: IO[List[RaisedSystemAlert]] = raisedRef.get
+
+      def resolved: IO[List[String]] = resolvedRef.get
     }
 
   // --- Fixture builders ---

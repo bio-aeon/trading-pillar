@@ -434,7 +434,7 @@ differences that are still there once more:
 | Alert | When |
 |---|---|
 | `binance-reconciliation:<account id>` | the balances differ from what the records leave, and the differences are not the ones raised last. The title is `Binance balances differ: account <id>`, and the body names each asset as `<asset>: recorded <amount>, Binance <amount>`, in plain digits without trailing zeros, and the instant `asOf` |
-| `binance-reconciled:<account id>` | the first comparison that finds the balances equal after a `binance-reconciliation` was raised, once. The title is `Binance balances match: account <id>` |
+| `resolved:binance-reconciliation:<account id>` | the first comparison that finds the balances equal after a `binance-reconciliation` was delivered, once. The title is `Resolved: Binance balances differ: account <id>`, and the body tells when the alert was first raised and when it resolved |
 
 An alert is raised before it is remembered, so one that fails to go out is tried again at the next
 run.
@@ -697,7 +697,7 @@ stores each record's translations, which every reader reads through `AccountOper
 |---|---|
 | `binance-unvalued:<account id>` | records that no price could value, once each in a process |
 | `binance-reconciliation:<account id>` | the balances Binance reports differ from what the records leave, and the differences changed since the last alert |
-| `binance-reconciled:<account id>` | the balances matched again after a `binance-reconciliation`, once |
-| `process-crashed:binance-sync:<account id>` | the account's loop failed, a refused key included |
+| `resolved:binance-reconciliation:<account id>` | the balances matched again after a `binance-reconciliation` was delivered, once |
+| `process-crashed:binance-sync:<account id>` | the account's loop failed, a refused key included; resolved by the loop's next run that succeeds |
 
 See [`alerts.md`](alerts.md#hooks-that-raise-system-alerts).

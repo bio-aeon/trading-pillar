@@ -36,9 +36,8 @@ final class IbkrReconciler[F[_]: Logging] private (
     *
     * Differences are raised as the system alert `ibkr-reconciliation:<account id>`, naming each
     * instrument with its symbol, contract id and both quantities, and raised again only when they
-    * change. Once they clear, `ibkr-reconciled:<account id>` follows. An instrument IB does not
-    * report is named by the symbol of its stored record, or by its contract id alone when there is
-    * none.
+    * change. Once they clear, the alert is resolved. An instrument IB does not report is named by
+    * the symbol of its stored record, or by its contract id alone when there is none.
     */
   def reconcile(accountId: AccountId, reported: IbkrOpenPositions): F[Unit] =
     for {
@@ -66,15 +65,7 @@ final class IbkrReconciler[F[_]: Logging] private (
     before: List[Difference],
     now: List[Difference]
   ): F[Unit] =
-    if (now.isEmpty)
-      F.whenA(before.nonEmpty)(
-        systemAlerts.raise(
-          s"$MatchedAlert:${accountId.value}",
-          s"IB positions match: account ${accountId.value}",
-          s"Recorded positions of account ${accountId.value} match the Open Positions IB " +
-            s"reports at the end of $day."
-        )
-      )
+    if (now.isEmpty) systemAlerts.resolve(s"$DifferentAlert:${accountId.value}")
     else
       F.whenA(now != before)(
         systemAlerts.raise(
@@ -88,7 +79,6 @@ final class IbkrReconciler[F[_]: Logging] private (
 object IbkrReconciler {
 
   private val DifferentAlert = "ibkr-reconciliation"
-  private val MatchedAlert = "ibkr-reconciled"
 
   private def differencesText(
     accountId: AccountId,

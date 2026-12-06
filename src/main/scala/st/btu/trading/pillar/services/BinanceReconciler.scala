@@ -64,8 +64,7 @@ final class BinanceReconciler[F[_]: Logging] private (
     *
     * Differences are raised as the system alert `binance-reconciliation:<account id>`, naming each
     * asset with the amount recorded and the amount Binance reports, and the instant `asOf`, and
-    * raised again only when they change. Once they clear, `binance-reconciled:<account id>`
-    * follows.
+    * raised again only when they change. Once they clear, the alert is resolved.
     *
     * @param listed
     *   the pairs Binance lists, which tell Simple Earn's tokens, left out, from coins
@@ -108,15 +107,7 @@ final class BinanceReconciler[F[_]: Logging] private (
     before: List[Difference],
     now: List[Difference]
   ): F[Unit] =
-    if (now.isEmpty)
-      F.whenA(before.nonEmpty)(
-        systemAlerts.raise(
-          s"$MatchedAlert:${accountId.value}",
-          s"Binance balances match: account ${accountId.value}",
-          s"Recorded balances of account ${accountId.value} match the balances Binance reports as " +
-            s"of $asOf."
-        )
-      )
+    if (now.isEmpty) systemAlerts.resolve(s"$DifferentAlert:${accountId.value}")
     else
       F.whenA(now != before)(
         systemAlerts.raise(
@@ -130,7 +121,6 @@ final class BinanceReconciler[F[_]: Logging] private (
 object BinanceReconciler {
 
   private val DifferentAlert = "binance-reconciliation"
-  private val MatchedAlert = "binance-reconciled"
 
   private def differencesText(
     accountId: AccountId,

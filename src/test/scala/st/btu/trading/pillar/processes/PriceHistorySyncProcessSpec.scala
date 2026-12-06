@@ -165,7 +165,7 @@ class PriceHistorySyncProcessSpec extends Specification with CatsEffect {
         } yield synced must contain(rateLimitedTicker, okTicker)
       }
 
-      "raises a sync-failed system alert once, at the third consecutive failure, then sync-recovered on the next success" >> {
+      "raises a sync-failed system alert once, at the third consecutive failure, and resolves it at the next success" >> {
         val ticker = Ticker("FLAKY")
         val report = SyncReport(ticker, Source.Yahoo, 1, 1, 0, LocalDate.now, LocalDate.now)
 
@@ -180,10 +180,11 @@ class PriceHistorySyncProcessSpec extends Specification with CatsEffect {
           process <- buildProcess(watchlist, service, fastConfig, alerts)
           _ <- process.run.take(4).compile.drain
           raised <- alerts.raised
-        } yield raised.map(_.name) must_== List(
-          s"sync-failed:${ticker.value}",
-          s"sync-recovered:${ticker.value}"
-        )
+          resolved <- alerts.resolved
+        } yield {
+          raised.map(_.name) must_== List(s"sync-failed:${ticker.value}")
+          resolved.filter(_.startsWith("sync-failed")) must_== List(s"sync-failed:${ticker.value}")
+        }
       }
 
       "raises no system alert when failures stay below the threshold before succeeding" >> {

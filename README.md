@@ -230,8 +230,9 @@ serves it (Yahoo for an Interactive Brokers instrument; Tinkoff, on the instrume
 a Tinkoff one once a Tinkoff adapter is wired into the router; Binance for a Binance coin once a
 Binance adapter is), and the rate tickers that convert the currencies of their operations into the
 base currency. A sync failure raises a
-`sync-failed:<ticker>` system alert after 3 consecutive failures, and a matching
-`sync-recovered:<ticker>` once it succeeds again.
+`sync-failed:<ticker>` system alert after 3 consecutive failures, which is resolved once the
+ticker syncs again: if the alert was delivered, a notice tells when it was first raised and when it
+cleared.
 
 ### b) Implement and register your own `Strategy`
 

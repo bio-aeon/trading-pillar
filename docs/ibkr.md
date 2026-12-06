@@ -534,8 +534,9 @@ object IbkrReconciler {
     id alone when there is none. The alert is about the account as the library knows it, by its
     `AccountId`: the IB account id is never named, in the alert or in the log.
   - The alert is raised again only when the differences change, as the alert shows them.
-  - Once the differences are gone, the system alert `ibkr-reconciled:<account id>` follows, once.
-    Differences that come back after that are raised again.
+  - Once the differences are gone, the alert is resolved, and a notice that it cleared follows if
+    it was delivered (see [`alerts.md`](alerts.md#system-alerts)). Differences that come back after
+    that are raised again.
   - Like every system alert, they go through the dispatcher's guards (see
     [`alerts.md`](alerts.md#system-alerts)), so an alert within the cooldown of the previous one is
     recorded as suppressed.
@@ -544,7 +545,7 @@ object IbkrReconciler {
   out is tried again at the next sync.
 - **A difference can be transient**: a row IB books after a sync read its window is stored by a later
   sync, which reads the last `rereadDays` again, and the next reconciliation then finds the
-  positions equal and raises `ibkr-reconciled`.
+  positions equal and resolves the alert.
 - **A failure** of the reconciliation, such as an unreadable storage, fails the account's loop like
   a failure of its sync.
 

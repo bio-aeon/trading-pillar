@@ -608,8 +608,8 @@ keyed by `(ticker, source, date)` and nothing deletes them.
 - The README quick start configures this with `interval = 6h`, `backfillYears = 2`,
   `overlapDays = 5`, `rateLimitBackoff = 60s`, `metadataRefresh = 7d`.
 - System alerts and the consecutive-failure threshold that drives them
-  (`sync-failed:<ticker>` / `sync-recovered:<ticker>` / `process-crashed:price-history-sync`) are
-  documented in [`alerts.md`](alerts.md#system-alerts).
+  (`sync-failed:<ticker>`, resolved at the ticker's next successful sync, and
+  `process-crashed:price-history-sync`) are documented in [`alerts.md`](alerts.md#system-alerts).
 
 ## Held instruments on the watchlist
 

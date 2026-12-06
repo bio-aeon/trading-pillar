@@ -76,6 +76,8 @@ class IbkrReconcilerSpec extends Specification with CatsEffect {
       reconciler.reconcile(account, statement)
 
     def raised: IO[List[RaisedSystemAlert]] = alerts.raised
+
+    def resolved: IO[List[String]] = alerts.resolved
   }
 
   private def fixture(
@@ -192,11 +194,7 @@ class IbkrReconcilerSpec extends Specification with CatsEffect {
             _ <- f.reconcile(reported(position("12345", "VOD", 10)))
             _ <- f.reconcile(reported(position("12345", "VOD", 8)))
             raised <- f.raised
-          } yield raised.map(_.name) must_== List(
-            "ibkr-reconciliation:1",
-            "ibkr-reconciled:1",
-            "ibkr-reconciliation:1"
-          )
+          } yield raised.map(_.name) must_== List("ibkr-reconciliation:1", "ibkr-reconciliation:1")
         }
 
         "are raised again at the next reconciliation when raising them failed" >> {
@@ -211,6 +209,8 @@ class IbkrReconcilerSpec extends Specification with CatsEffect {
                     if (n == 0) IO.raiseError(new RuntimeException("alert channel down"))
                     else recorded.raise(name, title, body)
                   )
+
+              def resolve(name: String): IO[Unit] = recorded.resolve(name)
             }
             reconciler <- reconcilerOver(List(moved("12345", 10)), Nil, flaky)
             first <- reconciler
@@ -236,22 +236,14 @@ class IbkrReconcilerSpec extends Specification with CatsEffect {
       }
 
       "the all-clear" >> {
-        "is raised as ibkr-reconciled:<account id> once the differences clear, and only once" >> {
+        "resolves the difference alert at every reconciliation that finds the positions equal" >> {
           for {
             f <- fixture(List(moved("12345", 10)))
             _ <- f.reconcile(reported(position("12345", "VOD", 8)))
             _ <- f.reconcile(reported(position("12345", "VOD", 10)))
             _ <- f.reconcile(reported(position("12345", "VOD", 10)))
-            raised <- f.raised
-          } yield {
-            raised.map(_.name) must_== List("ibkr-reconciliation:1", "ibkr-reconciled:1")
-            raised.last must_== RaisedSystemAlert(
-              "ibkr-reconciled:1",
-              "IB positions match: account 1",
-              "Recorded positions of account 1 match the Open Positions IB reports at the end of " +
-                "2026-11-06."
-            )
-          }
+            resolved <- f.resolved
+          } yield resolved must_== List("ibkr-reconciliation:1", "ibkr-reconciliation:1")
         }
       }
     }

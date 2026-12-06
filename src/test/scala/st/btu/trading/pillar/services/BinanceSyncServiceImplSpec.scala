@@ -1147,20 +1147,19 @@ class BinanceSyncServiceImplSpec extends Specification with CatsEffect {
           }
         }
 
-        "are followed by the all-clear, once, when the balances match again" >> {
+        "are resolved once the balances match again" >> {
           for {
             f <- fixture(funded.copy(spot = Map(asset("BTC") -> BigDecimal("0.09"))))
             _ <- f.service.sync
             _ <- f.api.setBalances(Map(asset("BTC") -> BigDecimal("0.1")))
             _ <- f.nextHour
             _ <- f.service.sync
-            _ <- f.nextHour
-            _ <- f.service.sync
             raised <- reconciliations(f)
-          } yield raised.map(_.name) must_== List(
-            "binance-reconciliation:1",
-            "binance-reconciled:1"
-          )
+            resolved <- f.alerts.resolved
+          } yield {
+            raised.map(_.name) must_== List("binance-reconciliation:1")
+            resolved must contain("binance-reconciliation:1")
+          }
         }
 
         "are raised again by a new process" >> {

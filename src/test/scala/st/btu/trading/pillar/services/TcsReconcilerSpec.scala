@@ -51,6 +51,8 @@ class TcsReconcilerSpec extends Specification with CatsEffect {
       reconciler.reconcile(accountId, positions, at)
 
     def raised: IO[List[RaisedSystemAlert]] = alerts.raised
+
+    def resolved: IO[List[String]] = alerts.resolved
   }
 
   private def fixture(
@@ -104,14 +106,15 @@ class TcsReconcilerSpec extends Specification with CatsEffect {
         )
       }
 
-      "raises tcs-reconciled once a comparison finds no difference after one was raised" >> {
+      "resolves the difference alert at every comparison that finds no difference" >> {
         for {
           f <- fixture(tenSber)
           _ <- f.reconcile(twelveSber)
           _ <- f.reconcile(twelveSber)
           _ <- f.reconcile(tenSberReported)
-          raised <- f.raised
-        } yield raised.map(_.name) must_== List("tcs-reconciliation:1", "tcs-reconciled:1")
+          _ <- f.reconcile(tenSberReported)
+          resolved <- f.resolved
+        } yield resolved must_== List("tcs-reconciliation:1", "tcs-reconciliation:1")
       }
 
       "never announces a difference the next comparison no longer finds" >> {

@@ -34,8 +34,8 @@ trait BinanceSyncService[F[_]] {
     * run, so that a coin bought on a pair new to the account appears within one interval and not at
     * the next read of every pair. A difference that stays the same brings the pairs in once. After
     * the trades the comparison is made again over what the run recorded, still as of that instant,
-    * and a difference is raised as the system alert `binance-reconciliation:<account id>`, and the
-    * match that follows as `binance-reconciled:<account id>` (see [[BinanceReconciler]]).
+    * and a difference is raised as the system alert `binance-reconciliation:<account id>`, which is
+    * resolved once the balances match (see [[BinanceReconciler]]).
     *
     * What no cash prices, such as a trade between two coins, a commission paid in BNB or a coin
     * credited as a distribution, is valued by the close of a one-minute bar, which is read the

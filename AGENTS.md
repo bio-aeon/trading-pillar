@@ -120,8 +120,11 @@ Tests mirror this tree under `src/test/scala`. In-memory fakes for every port li
   Evidence beyond a plain type class of `F`, such as `Lift[F, I]` or
   `WithLocal[F, ProcessContext]`, is an implicit parameter next to `logs`, not a context bound.
 - **Processes** are fs2 streams. Self-restarting loops use `ProcessLoop.restarting`, which logs a
-  crash, raises a `process-crashed:<name>` system alert and restarts after the backoff. Take a
-  fresh `TraceIds.next` per iteration and read "now" and "today" through `UtcClock`.
+  crash, raises a `process-crashed:<name>` system alert, restarts after the backoff and resolves
+  the alert once a run succeeds. Take a fresh `TraceIds.next` per iteration and read "now" and
+  "today" through `UtcClock`.
+- **System alerts** that tell of a condition, such as a crashed loop or positions that differ, are
+  resolved with `SystemAlerts.resolve` once it clears, so that a notice tells when it ended.
 - **Errors** are sealed ADTs extending `Exception`, raised in `F` (`MarketDataError`, `FlexError`,
   `BinanceError`, `BinanceKeyError`) or returned as `Either` from pure code (`BacktestError`,
   `IbkrStatementError`, `BinanceRecordError`).
