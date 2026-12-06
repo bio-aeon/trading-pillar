@@ -650,6 +650,43 @@ be at least zero), `currency`, a nullable `acquired_on` date, `created_at`, and 
 whose `ref` names no executed `security_in` of an instrument, so a store that does not check that
 when it saves loses nothing.
 
+## `CorrectionEntryStorage[F[_]]`
+
+```scala
+trait CorrectionEntryStorage[F[_]] {
+  def entries(accountId: AccountId): F[List[CorrectionEntry]]
+  def recordTranslations(accountId: AccountId, operations: List[AccountOperation]): F[Unit]
+}
+```
+
+The consumer provides the entries, for example through operator tooling, and trading-pillar
+(`CorrectionProcessImpl`, every `CorrectionProcessImpl.Interval` for every account by default) reads
+them and records their operations. A `CorrectionEntry` is an event a broker did not report: a
+corporate action Tinkoff applied without an operation, or cash its API omits. Its `change` decides
+the operations it stands for. A `CorrectionChange.Units`, of a kind of `CorrectionKind.OfUnits`
+(`conversion`, `split`, `spinoff` or `removal`), has at least one leg and is one operation for each,
+of kind `conversion`, `split`, `spinoff` or `security_out`, sharing the group
+`correction:<entry id>`, with the entry's cash on the leg that gives units up with the lowest id. A
+`CorrectionChange.Cash`, of a kind of `CorrectionKind.OfCash` (`variation_margin`, `fee` or
+`other`), is one operation of its amount, with no instrument. Every operation is executed at the
+entry's `effectiveAt`, in its `currency`, with the broker type `correction <kind>`, and its `ref`
+starts with `CorrectionEntry.RefPrefix`, `correction:`, as no broker's own ref does.
+
+`recordTranslations` makes the account's operations whose `ref` starts with `correction:` exactly
+the ones given: it stores each, replacing a stored operation of the same `(account_id, ref)` in the
+store `AccountOperationStorage` reads, and removes the operations of that prefix it is no longer
+given, so a deleted entry takes its operations with it. It leaves every other operation as it is.
+`entries` fails on a stored entry that fits neither change, such as a kind of cash with legs or a
+kind of units without any, rather than leave it out, which would remove its recorded operations.
+
+A relational implementation could use a table such as `correction_entries` with a generated `id`,
+`account_id`, `kind` (the `value` of the `CorrectionKind`), `effective_at`, `currency`, `cash` (a
+fixed-point decimal, positive when paid to the holder), `description`, `created_at` and
+`updated_at`, and `correction_entry_legs` with a generated `id`, `entry_id`, `instrument_id` (the
+broker's id of the instrument, the broker being the account's), a signed `quantity`, a nullable
+`price`, and a unique key on `(entry_id, instrument_id)`. The checks of an entry belong to the
+tooling that saves it, such as units given up within the position held before `effective_at`.
+
 ## `PaperStorage[F[_]]`
 
 ```scala
@@ -693,7 +730,7 @@ implementation runs its statements in one transaction.
 | `BinanceRecordStorage` | `binance_records` (and `account_operations`) | `record` | `latestOccurredAt`, `records`, `lastTradeIds`, for the sync only |
 | `BinancePairStorage` | `binance_pairs` | `upsert` | `all`, for the rebuild only |
 | `BinanceMinutePriceStorage` | `binance_minute_prices` | `save` | `closes`, for the sync and the rebuild |
-| `AccountOperationStorage` | `account_operations` | none, written by `TcsPortfolioOperationStorage.record`, `IbkrStatementStorage.record` and `BinanceRecordStorage.record` | `operations` |
+| `AccountOperationStorage` | `account_operations` | none, written by `TcsPortfolioOperationStorage.record`, `IbkrStatementStorage.record`, `BinanceRecordStorage.record` and `CorrectionEntryStorage.recordTranslations` | `operations` |
 | `PriceHistoryStorage` | `price_history` | `upsertBars` | `lastBarDate`, `bars`, `latestBars` |
 | `InstrumentStorage` | `instrument_metadata` | `upsert` | `find` |
 | `WatchlistStorage` | `watchlist_items` | `add`, `remove` | `allEnabled`, `byAccount` |
@@ -709,6 +746,7 @@ implementation runs its statements in one transaction.
 | `AllocationTargetStorage` | `allocation_targets` | none | `byAccount` |
 | `CorporateActionAllocationStorage` | `corporate_action_allocations` | none | `byAccount` |
 | `TransferCostStorage` | `transfer_costs` | none | `byAccount` |
+| `CorrectionEntryStorage` | `correction_entries` / `correction_entry_legs` (and `account_operations`) | `recordTranslations` | `entries` |
 | `PaperStorage` | `paper_accounts` / `paper_orders` / `paper_positions` | `insertOrder`, `recordFill` | `account`, `positions`, `recentOrders` |
 
 A trait with no library write ("none" in the third column) is populated entirely by the consumer,

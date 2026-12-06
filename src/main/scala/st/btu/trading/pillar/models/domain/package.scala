@@ -138,6 +138,23 @@ package object domain {
     implicit val loggable: Loggable[OperationGroup] = Loggable.stringValue
   }
 
+  /** The id a consumer's storage gives a [[CorrectionEntry]]. */
+  opaque type CorrectionEntryId = Long
+
+  object CorrectionEntryId {
+    def apply(value: Long): CorrectionEntryId = value
+    extension (entryId: CorrectionEntryId) def value: Long = entryId
+  }
+
+  /** The id a consumer's storage gives a [[CorrectionLeg]], unique among the legs of every entry.
+    */
+  opaque type CorrectionLegId = Long
+
+  object CorrectionLegId {
+    def apply(value: Long): CorrectionLegId = value
+    extension (legId: CorrectionLegId) def value: Long = legId
+  }
+
   /** The id a broker knows an instrument by, such as a FIGI at Tinkoff. */
   opaque type BrokerInstrumentId = String
 

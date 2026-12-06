@@ -33,7 +33,9 @@ order, dust conversion and distribution as Binance sent it with its translation;
 pair by pair, and a trade between two coins, a fee paid in BNB or a coin credited as a distribution
 is valued by the stored close of a one-minute bar. Every run also compares
 the balances Binance reports, in the spot and the funding wallet, with the ones the records leave,
-and raises a system alert while they differ. The valuation, the tax services and `/export` read those
+and raises a system alert while they differ. An event a broker did not report, the owner enters as a
+`CorrectionEntry`, whose operations `CorrectionProcessImpl` records next to the broker's, with refs
+of their own. The valuation, the tax services and `/export` read those
 translations, and an instrument is looked up by its `InstrumentKey`, the broker and the id that
 broker gives it, through a directory per broker. The price-history sync starts every cycle by putting
 the instruments each account holds on its watchlist, with the source setting its broker's pricing
@@ -87,7 +89,7 @@ Package root `st.btu.trading.pillar`:
 
 | Package | Contents |
 |---|---|
-| `models` | `Account`, `HttpProxy`; `domain` (`Broker`, `AccountOperation` with its kinds and states, commands, Tinkoff operations and `OperationType`), `market` (`Ticker`, `Bar`, `Quote`, `Source`, `SourceSetting`, `BrokerInstrument` with its `FutureTerms`, `MarketDataError`, `Prices`), `tg`, `tcs`, `ibkr` (`IbkrAccount`, `FlexToken`, `IbkrStatementRow`, `IbkrSection`, `IbkrStatement`), `binance` (`BinanceAccount`, `ApiKey`, `SecretKey`, `BinanceRecord`, `BinanceSource`, `BinancePair`, `BinanceBalances`, `BinanceDailyBar`, `BinanceRecordError`) |
+| `models` | `Account`, `HttpProxy`; `domain` (`Broker`, `AccountOperation` with its kinds and states, `CorrectionEntry` with its `CorrectionChange` and `CorrectionKind`, commands, Tinkoff operations and `OperationType`), `market` (`Ticker`, `Bar`, `Quote`, `Source`, `SourceSetting`, `BrokerInstrument` with its `FutureTerms`, `MarketDataError`, `Prices`), `tg`, `tcs`, `ibkr` (`IbkrAccount`, `FlexToken`, `IbkrStatementRow`, `IbkrSection`, `IbkrStatement`), `binance` (`BinanceAccount`, `ApiKey`, `SecretKey`, `BinanceRecord`, `BinanceSource`, `BinancePair`, `BinanceBalances`, `BinanceDailyBar`, `BinanceRecordError`) |
 | `gateways` | `TgGateway`, `CapturingTgGateway`, `MarketDataSource`, the `MarketDataSources` router, the `InstrumentDirectory` port, its `RoutingInstrumentDirectory` router and `StoredInstrumentDirectory` for a broker with no lookup, Interactive Brokers and Binance; adapters in `yahoo`, `tcs` (market data by board, instrument directory), `ibkr` (the Flex Web Service client, the statement parser), `binance` (the keyless `BinanceMarket` client and the keyed `BinanceApi` one over a shared transport, with their signing, pacing and errors, and `BinanceMarketDataSource`), `news`, `screener` |
 | `facades` | Tinkoff gRPC client (`TcsFacade`, `TcsGrpc`) |
 | `strategy` | `Strategy`, `ParameterizedStrategy`, `StrategyRegistry`, `BarHistory`, `indicators`; `backtest` (engine, metrics, sweeps, walk-forward); `reference` (example strategies only) |
@@ -95,7 +97,7 @@ Package root `st.btu.trading.pillar`:
 | `analytics` | return, performance and risk functions; `portfolio` (valuation, `Holdings`, positions, allocation, rebalancing, performance metrics, periods, snapshots) |
 | `paper`, `tax`, `charts` | paper broker; FIFO tax lots that keep the currency of their cost, carried through corporate actions, with the entered `TransferCost`s of transfers in and no lots for futures, and the annual estimate with its futures result; equity-curve PNG |
 | `services` | sync and command services (`TcsPortfolioService`, `TcsReconciler` over the pure `TcsReconciliation`, `IbkrSyncService` with the pure `IbkrRowTranslation` and `IbkrCorporateActions`, `IbkrReconciler` over the pure `IbkrReconciliation`, `BinanceSyncService` with the pure `BinanceTranslation`, `BinancePrices` and `BinanceInstruments`, `BinanceReconciler` over the pure `BinanceReconciliation`, `HeldInstrumentsService` with its pricing rules `HeldInstrumentPricing` and `IbkrYahooSymbols` and the `RateTickerConfig` of its rate tickers); `commands` (one handler per Telegram command, `CommandHandlers.standard`, `CommandEffect`, `CommandRunner`); `analysis` |
-| `processes` | long-running fs2 loops: Telegram updates, portfolio sync (Tinkoff and Interactive Brokers, the latter reconciling positions), the Binance records sync, price-history sync (adding held instruments first), analytics |
+| `processes` | long-running fs2 loops: Telegram updates, portfolio sync (Tinkoff and Interactive Brokers, the latter reconciling positions), the Binance records sync, price-history sync (adding held instruments first), analytics, the owner's corrections |
 | `mcp` | MCP server for AI agents: `McpTools` over the storages, market data sources and command handlers, `McpToolBuilder` (the conventions every tool follows), `McpToolServer`, `McpHttpServer` behind a bearer token, `EffectBridge` |
 | `storages` | persistence ports that consumers implement |
 | `data`, `security` | process context, UTC clock, trace ids; HMAC and AES helpers |
@@ -145,8 +147,8 @@ Tests mirror this tree under `src/test/scala`. In-memory fakes for every port li
 - **Persisted values are contracts.** Consumers store the circe encodings of backtest results, of
   `Proximity` and `QuietHours`, and of `Allocation` and `PortfolioMetrics`, the string values of
   enumeratum enums such as `Source`, `Broker`, `OperationKind`, `OperationState`, `IbkrSection`,
-  `BinanceSource`, `AlertKind`, `BindingMode` and `Period`, and the names of `Side` and
-  `PriceCrossed.Direction`. Renaming any of them breaks stored data.
+  `BinanceSource`, `CorrectionKind`, `AlertKind`, `BindingMode` and `Period`, and the names of
+  `Side` and `PriceCrossed.Direction`. Renaming any of them breaks stored data.
 - **Public API.** Every public type and member gets Scaladoc with a one-sentence summary; internals
   are `private` or `private[pillar]`. Narrowing or removing a public member breaks consumers, so
   propose it rather than doing it as part of another change.
