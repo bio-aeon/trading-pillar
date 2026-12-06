@@ -228,8 +228,12 @@ without a price counting zero.
   consumed cost as cost basis in the currencies the lots were paid in, `f` times the consumed units
   as `quantity`, and the holding days averaged as for a sale. The rest of the cost, `1 - f`, goes to
   the in-legs.
-- When `C` is not positive, `f` is zero, and the cash paid, `-C`, as in a rights subscription, adds
-  to the cost of the in-legs in the currency of the cash, next to the cost of the lots in theirs.
+- When `C` is not positive and some leg received units, `f` is zero, and the cash paid, `-C`, as in
+  a rights subscription, adds to the cost of the in-legs in the currency of the cash, next to the
+  cost of the lots in theirs.
+- A group with no in-legs disposes of all the units its out-legs gave up, `f` being one: for its
+  cash as proceeds, as in a buyout, or for nothing, as in a delisting, which realizes the whole
+  consumed cost as a loss in the currency of the out-leg.
 - Each in-leg gets one lot for each piece of lot that was consumed: its units times the piece's
   share of the out-leg's units, the acquisition date of the piece, and its share of the piece's
   cost, `(1 - f)` times it in each of its currencies plus the cash paid in proportion, in the
@@ -244,7 +248,8 @@ new instrument two lots of 10 units, at 50 and at 150, with the dates of the old
 shares costing 1000 into 50 shares of 40 each and 500 in cash has `f` of 500 / (500 + 2000), a fifth:
 a gain of 500 less 200 on 20 units, and a lot of 50 units costing 800. If the shares cost 1000 euros
 and the merger pays in dollars, the sale is of 20 units for 500 dollars against a cost basis of 200
-euros, and the 50 units cost 800 euros.
+euros, and the 50 units cost 800 euros. A delisting of 100 shares costing 800 is a sale of 100 units
+for nothing against a cost basis of 800.
 
 A group with no leg that gave up units opens a lot for each in-leg on the day of the action, which
 costs its share of the cash paid.

@@ -187,6 +187,9 @@ a day with neither) - this is exactly the `(invested, cashFlow)` pair persisted 
    cash from one total to the other and leaves the position of every instrument as it is. Tinkoff's
    buy or sale of a currency instrument whose currency the translation knows, such as USD000UTSTOM,
    is one.
+   A transfer of securities in or out of a Tinkoff account moves no cash: its translation has an
+   `amount` of zero, Tinkoff's payment being the value of the units transferred, while the operation
+   keeps their `price`.
 5. **External flows**: the `amount` of `deposit` and `withdrawal` operations, whatever the type the
    broker names them by (Tinkoff's SWIFT, acquiring and multi-currency transfers are deposits and
    withdrawals too), attributed to their own date; `invested` is their running sum, `cashFlow` is

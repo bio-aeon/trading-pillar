@@ -265,6 +265,22 @@ class TaxLotsCorporateActionsSpec extends Specification {
           ledger.open must_== Map(f2 -> List(lot(f2, 50, 16, d0)))
         }
 
+        "realizes the cost of units given up for nothing as a loss, as in a delisting" >> {
+          val ops = List(buy("F1", 800, 100, d0), conversion("F1", -100))
+
+          val ledger = TaxLots.fifo(ops, noTickers)
+
+          ledger.realized must_== List(realizedGain(f1, actionDay, 100, 0, 800, 60))
+          ledger.open must beEmpty
+        }
+
+        "sells units given up for cash alone for that cash, as in a buyout" >> {
+          val ops = List(buy("F1", 800, 100, d0), conversion("F1", -100, cash = 1000))
+
+          TaxLots.fifo(ops, noTickers).realized must_==
+            List(realizedGain(f1, actionDay, 100, 1000, 800, 60))
+        }
+
         "carries the currency of the cost to the units received" >> {
           val ops = List(
             buy("F1", 1000, 100, d0, currency = "EUR"),

@@ -16,9 +16,11 @@ final class TcsOperationTranslation private (currencyInstruments: Map[Figi, Curr
     * The quantity is the executed units, `quantity` less `quantityRest`, signed by the kind. The
     * `ref` is the operation's own, `TcsPortfolioOperation.ref`.
     *
-    * The amount is the operation's payment, except for futures. A variation margin is positive when
-    * credited and negative when debited, whichever sign Tinkoff gives it, and its quantity is zero.
-    * The buy or sale of a futures contract, and an expiration, have an amount of zero.
+    * The amount is the operation's payment, except for futures and transfers of securities. A
+    * variation margin is positive when credited and negative when debited, whichever sign Tinkoff
+    * gives it, and its quantity is zero. The buy or sale of a futures contract, and an expiration,
+    * have an amount of zero, and so does a transfer of securities in or out, whose payment is the
+    * value of the units transferred.
     *
     * The buy or sale of a currency instrument whose currency the translation knows is a conversion:
     * two `exchange` legs with no instrument, price or quantity. One carries the payment in its
@@ -139,7 +141,9 @@ object TcsOperationTranslation {
     operation.operationTypeEnum match {
       case OperationType.AccruingVarmargin => operation.amount.abs
       case OperationType.WritingOffVarmargin => -operation.amount.abs
-      case OperationType.FutureExpiration => BigDecimal(0)
+      case OperationType.FutureExpiration | OperationType.InputSecurities |
+          OperationType.OutputSecurities =>
+        BigDecimal(0)
       case _ if isFuturesTrade(operation, kind) => BigDecimal(0)
       case _ => operation.amount
     }

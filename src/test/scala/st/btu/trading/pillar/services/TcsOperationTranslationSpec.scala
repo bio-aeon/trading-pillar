@@ -242,6 +242,18 @@ class TcsOperationTranslationSpec extends Specification {
           ).amount must_== BigDecimal(-190000)
         }
 
+        "is zero for securities transferred in, whatever value Tinkoff reports with them" >> {
+          translated(
+            operation("OPERATION_TYPE_INPUT_SECURITIES", quantity = 3, price = 10, amount = 30)
+          ).amount must_== BigDecimal(0)
+        }
+
+        "is zero for securities transferred out, whatever value Tinkoff reports with them" >> {
+          translated(
+            operation("OPERATION_TYPE_OUTPUT_SECURITIES", quantity = 3, price = 10, amount = 30)
+          ).amount must_== BigDecimal(0)
+        }
+
         "keeps the payment of a fee charged on a futures contract" >> {
           translated(
             operation("OPERATION_TYPE_BROKER_FEE", amount = -10, instrumentType = Some("futures"))

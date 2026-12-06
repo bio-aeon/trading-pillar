@@ -370,11 +370,12 @@ object TaxLots {
     }
 
     // Each leg that gave up units moves the lots it consumed to what the group received: the units
-    // keep their acquisition dates and their cost, apart from the share the cash disposes of,
-    // which is a sale. Several legs that gave up units split what was received, and the cash, by
-    // their value when every one has a value above zero, else by their units, so each has a share
-    // that carries its cost. The shares are apportioned, so they add up to the units received and
-    // to the cash exactly.
+    // keep their acquisition dates and their cost, apart from the share the cash disposes of, which
+    // is a sale. A group that receives no units disposes of all of them, for its cash or for
+    // nothing, as in a buyout or a delisting. Several legs that gave up units split what was
+    // received, and the cash, by their value when every one has a value above zero, else by their
+    // units, so each has a share that carries its cost. The shares are apportioned, so they add up
+    // to the units received and to the cash exactly.
     private def convert(state: State, date: LocalDate, legs: List[OnInstrument]): State = {
       val gaveUp = legs.filter(_.operation.quantity.signum < 0)
       val received = legs.filter(_.operation.quantity.signum > 0)
@@ -383,7 +384,9 @@ object TaxLots {
       val terms = Terms(
         date,
         legs.find(_.operation.amount.signum != 0).map(_.operation.currency),
-        if (cash.signum > 0) divide(cash, cash + valueReceived) else Zero,
+        if (received.isEmpty) BigDecimal(1)
+        else if (cash.signum > 0) divide(cash, cash + valueReceived)
+        else Zero,
         received.zip(sharesOf(received)).map { case (leg, share) => Received(leg, share) }
       )
       val proceeds = cash.max(Zero)
