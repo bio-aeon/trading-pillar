@@ -77,6 +77,19 @@ is always `image/png`, and Telegram renders it inline instead of offering it as 
 See [`backtesting.md`](backtesting.md#equity-curve-images-chartsequitycurveimage-tggatewaysendphoto)
 for what the image contains and when it's sent.
 
+## Failed calls
+
+A failed Bot API call raises a `TgError` that names the method.
+
+- `InvalidRequest` reports a request the client could not build, such as a malformed request URL.
+- `Unreachable` reports a transport failure with a fixed reason and the cause's exception class.
+- `UnexpectedStatus` reports a non-success HTTP status, such as 429 when calls come too fast.
+- `UnexpectedResponse` reports an unreadable success response. A type mismatch names the field path
+  and the expected JSON type.
+
+The gateway logs the method and HTTP status. Its error details use fixed reasons, status codes,
+exception classes and response schema information.
+
 ## Inline keyboards and callback queries
 
 `/menu` (below) is the one command that replies with an inline keyboard instead of (or alongside)

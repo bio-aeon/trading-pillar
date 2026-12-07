@@ -128,7 +128,7 @@ Tests mirror this tree under `src/test/scala`. In-memory fakes for every port li
 - **System alerts** that tell of a condition, such as a crashed loop or positions that differ, are
   resolved with `SystemAlerts.resolve` once it clears, so that a notice tells when it ended.
 - **Errors** are sealed ADTs extending `Exception`, raised in `F` (`MarketDataError`, `FlexError`,
-  `BinanceError`, `BinanceKeyError`) or returned as `Either` from pure code (`BacktestError`,
+  `BinanceError`, `BinanceKeyError`, `TgError`) or returned as `Either` from pure code (`BacktestError`,
   `IbkrStatementError`, `BinanceRecordError`).
 - **Time and money.** Instants are UTC; bar dates are local to the exchange's time zone. Prices are
   `BigDecimal` at `Prices.Scale`. Divide with `Indicators.divide`, and round figures computed
@@ -144,6 +144,9 @@ Tests mirror this tree under `src/test/scala`. In-memory fakes for every port li
 - **Telegram input** comes from the allowed chats only. `TgUpdatesProcessImpl` turns an update into
   a command for its chat and runs it only for a chat in `allowedChats`, answering nothing else; a
   new kind of update goes through the same check.
+- **Telegram token.** The Bot API carries the token in its URL. `TgGatewayImpl` logs the method and
+  HTTP status. Limit `TgError` diagnostics to safe values such as status codes, schema paths and
+  transport exception classes.
 - **Persisted values are contracts.** Consumers store the circe encodings of backtest results, of
   `Proximity` and `QuietHours`, and of `Allocation` and `PortfolioMetrics`, the string values of
   enumeratum enums such as `Source`, `Broker`, `OperationKind`, `OperationState`, `IbkrSection`,

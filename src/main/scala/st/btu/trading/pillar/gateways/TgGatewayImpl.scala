@@ -1,10 +1,11 @@
 package st.btu.trading.pillar.gateways
 
+import cats.syntax.either.*
 import cats.syntax.flatMap.*
 import cats.syntax.functor.*
 import cats.syntax.show.*
 import cats.{Functor, Monad}
-import io.circe.{Decoder, Json}
+import io.circe.*
 import io.circe.parser.decode
 import sttp.client3.*
 import sttp.model.{Part, Uri}
@@ -15,7 +16,11 @@ import tofu.syntax.logging.*
 
 import java.net.{URI, URLEncoder}
 import java.nio.charset.StandardCharsets
+import scala.util.control.NonFatal
 
+/** The Telegram Bot API client. Logs identify calls by method and HTTP status. A failed call raises
+  * a [[TgError]] with the method and a diagnostic safe to log.
+  */
 final class TgGatewayImpl[F[_]: Logging](token: tg.Token, backend: SttpBackend[F, Any])(implicit
   F: Monad[F],
   R: Throws[F]
@@ -92,59 +97,92 @@ final class TgGatewayImpl[F[_]: Logging](token: tg.Token, backend: SttpBackend[F
     sendMultipart("sendPhoto", parts)
   }
 
-  private def sendMultipart(path: String, parts: Seq[Part[BasicRequestBody]]): F[Unit] = {
-    val req = basicRequest
-      .post(Uri(URI.create(s"${TgGatewayImpl.ApiBaseUrl}${token.show}/$path")))
-      .multipartBody(parts)
-
-    for {
-      _ <- debug"${requestToString(req)}"
-      resp <- req.send(backend)
-      _ <- debug"${responseToString(resp)}"
-      result <- checkStatus(resp)
-    } yield result
-  }
+  private def sendMultipart(method: String, parts: Seq[Part[BasicRequestBody]]): F[Unit] =
+    send(method) {
+      basicRequest
+        .post(Uri(URI.create(s"${TgGatewayImpl.ApiBaseUrl}${token.value}/$method")))
+        .multipartBody(parts)
+    }.flatMap(checkStatus(method, _))
 
   private[gateways] def parseResponse[A: Decoder](
+    method: String,
     response: Response[Either[String, String]]
   ): F[A] = {
     def parseContent(content: String): F[A] =
       decode[A](content)
-        .fold(err => R.raise(new Exception(s"Failed to parse response: $err")), F.pure)
+        .fold(
+          error => R.raise(TgError.UnexpectedResponse(method, describeResponseError(error))),
+          F.pure
+        )
 
     if (response.isSuccess) {
       response.body match {
         case Right(content) => parseContent(content)
-        case Left(_) => R.raise(new Exception("Empty response body"))
+        case Left(_) => R.raise(TgError.UnexpectedResponse(method, "an empty body"))
       }
     } else {
-      R.raise(new Exception(s"Unexpected response status: ${response.code}"))
+      R.raise(TgError.UnexpectedStatus(method, response.code))
     }
   }
 
-  private[gateways] def checkStatus(response: Response[Either[String, String]]): F[Unit] =
-    Either
-      .cond(
-        response.isSuccess,
-        F.unit,
-        R.raise[Unit](new Exception(s"Unexpected response status: ${response.code}"))
-      )
-      .merge
+  // Circe failures can include the rejected JSON in their message.
+  private def describeResponseError(error: Error): String =
+    error match {
+      case _: ParsingFailure => "invalid JSON"
+      case failure: DecodingFailure =>
+        val path = CursorOp.opsToPath(failure.history)
+        val location = if (path.isEmpty) "the response" else path
+        failure.reason match {
+          case DecodingFailure.Reason.MissingField => s"a missing field at $location"
+          case DecodingFailure.Reason.WrongTypeExpectation(expected, _) =>
+            s"expected $expected at $location"
+          case DecodingFailure.Reason.CustomReason(_) => s"an invalid value at $location"
+        }
+    }
+
+  private[gateways] def checkStatus(
+    method: String,
+    response: Response[Either[String, String]]
+  ): F[Unit] =
+    if (response.isSuccess) F.unit
+    else R.raise(TgError.UnexpectedStatus(method, response.code))
 
   private[gateways] def sendRequest[Res](
-    path: String,
+    method: String,
     queryString: String,
-    handleRes: Response[Either[String, String]] => F[Res]
-  ): F[Res] = {
-    val req = basicRequest
-      .get(Uri(URI.create(s"${TgGatewayImpl.ApiBaseUrl}${token.show}/$path?$queryString")))
+    handleRes: (String, Response[Either[String, String]]) => F[Res]
+  ): F[Res] =
+    send(method) {
+      basicRequest
+        .get(Uri(URI.create(s"${TgGatewayImpl.ApiBaseUrl}${token.value}/$method?$queryString")))
+    }.flatMap(handleRes(method, _))
 
-    for {
-      _ <- debug"${requestToString(req)}"
-      resp <- req.send(backend)
-      _ <- debug"${responseToString(resp)}"
-      result <- handleRes(resp)
-    } yield result
+  private def send(
+    method: String
+  )(buildRequest: => Request[Either[String, String], Any]): F[Response[Either[String, String]]] =
+    Either.catchNonFatal(buildRequest) match {
+      case Left(_) => R.raise(TgError.InvalidRequest(method))
+      case Right(request) =>
+        val monad = backend.responseMonad
+        for {
+          _ <- debug"Bot API $method"
+          response <- monad.handleError(request.send(backend)) { case NonFatal(failure) =>
+            monad.error(unreachable(method, failure))
+          }
+          _ <- debug"Bot API $method answered ${response.code.code}"
+        } yield response
+    }
+
+  // Both the failure and its cause can carry a request URL in their messages.
+  private def unreachable(method: String, failure: Throwable): TgError.Unreachable = {
+    val reason = failure match {
+      case _: SttpClientException.ConnectException => "connection failed"
+      case _: SttpClientException.TimeoutException => "request timed out"
+      case _: SttpClientException.ReadException => "response read failed"
+      case _ => "transport failed"
+    }
+    val causeClass = Option(failure.getCause).getOrElse(failure).getClass.getName
+    TgError.Unreachable(method, s"$reason ($causeClass)")
   }
 }
 

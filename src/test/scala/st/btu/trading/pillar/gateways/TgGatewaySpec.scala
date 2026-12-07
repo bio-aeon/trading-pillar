@@ -11,10 +11,13 @@ import sttp.client3.testing.SttpBackendStub
 import sttp.client3.{ByteArrayBody, MultipartBody, StringBody}
 import sttp.model.StatusCode
 import st.btu.trading.pillar.models.tg
+import st.btu.trading.pillar.testkit.LogFakes
 import tofu.Delay
 import tofu.logging.Logging
 
-import java.net.URLDecoder
+import java.io.{IOException, PrintWriter, StringWriter}
+import java.net.{ConnectException, URLDecoder, URLEncoder}
+import java.nio.charset.StandardCharsets.UTF_8
 
 private final case class CapturedRequest(method: String, uri: String, body: Any)
 
@@ -32,7 +35,9 @@ class TgGatewaySpec extends Specification with CatsEffect {
 
   implicit val logging: Logging[IO] = Logging.Make.plain[IO].forService[TgGateway[IO]]
 
-  private val token = tg.Token("test-token")
+  private val TokenText = "123456:telegram-gateway-test-token"
+  private val EncodedToken = URLEncoder.encode(TokenText, UTF_8)
+  private val token = tg.Token(TokenText)
   private val chatId = tg.ChatId(123)
 
   private val errorGateway: TgGatewayImpl[IO] = {
@@ -40,6 +45,22 @@ class TgGatewaySpec extends Specification with CatsEffect {
       SttpBackendStub[IO, Any](implicitly).whenAnyRequest
         .thenRespond("error", StatusCode.BadRequest)
     TgGatewayImpl.create[IO](token, backend)
+  }
+
+  // The sttp stub wraps the transport failure with the actual request.
+  private def unreachableGateway(cause: IOException): TgGatewayImpl[IO] = {
+    val backend = SttpBackendStub[IO, Any](implicitly).whenAnyRequest
+      .thenRespondF(IO.raiseError(cause))
+    TgGatewayImpl.create[IO](token, backend)
+  }
+
+  private def connectionRefusedGateway: TgGatewayImpl[IO] =
+    unreachableGateway(new ConnectException("Connection refused"))
+
+  private def printed(error: Throwable): String = {
+    val text = new StringWriter
+    error.printStackTrace(new PrintWriter(text))
+    text.toString
   }
 
   // Captures the single request the stub matches, into a Ref readable once the call under test
@@ -177,9 +198,9 @@ class TgGatewaySpec extends Specification with CatsEffect {
         val gateway = TgGatewayImpl.create[IO](token, backend)
 
         gateway.getUpdates(0).attempt.map { result =>
-          result must beLeft[Throwable].like { case e =>
-            e.getMessage must contain("500")
-          }
+          result must beLeft[Throwable](
+            TgError.UnexpectedStatus("getUpdates", StatusCode.InternalServerError)
+          )
         }
       }
 
@@ -190,9 +211,28 @@ class TgGatewaySpec extends Specification with CatsEffect {
         val gateway = TgGatewayImpl.create[IO](token, backend)
 
         gateway.getUpdates(0).attempt.map { result =>
-          result must beLeft[Throwable].like { case e =>
-            e.getMessage must contain("Failed to parse")
-          }
+          result must beLeft[Throwable](TgError.UnexpectedResponse("getUpdates", "invalid JSON"))
+        }
+      }
+
+      "reports the field and expected type of an invalid updates list" >> {
+        val backend = SttpBackendStub[IO, Any](implicitly).whenAnyRequest
+          .thenRespond(s"""{"ok":true,"result":"$TokenText"}""")
+        val gateway = TgGatewayImpl.create[IO](token, backend)
+
+        gateway.getUpdates(0).attempt.map { result =>
+          result must beLeft[Throwable](
+            TgError.UnexpectedResponse("getUpdates", "expected array at .result")
+          )
+        }
+      }
+
+      "raises a gateway error when the request URL is malformed" >> {
+        val backend = SttpBackendStub[IO, Any](implicitly)
+        val gateway = TgGatewayImpl.create[IO](tg.Token(s"$TokenText "), backend)
+
+        gateway.getUpdates(0).attempt.map { result =>
+          result must beLeft[Throwable](TgError.InvalidRequest("getUpdates"))
         }
       }
     }
@@ -211,9 +251,9 @@ class TgGatewaySpec extends Specification with CatsEffect {
 
       "fails on error response" >>
         errorGateway.sendMessage(chatId, "test message").attempt.map { result =>
-          result must beLeft[Throwable].like { case e =>
-            e.getMessage must contain("400")
-          }
+          result must beLeft[Throwable](
+            TgError.UnexpectedStatus("sendMessage", StatusCode.BadRequest)
+          )
         }
     }
 
@@ -248,9 +288,9 @@ class TgGatewaySpec extends Specification with CatsEffect {
 
       "fails on error response" >>
         errorGateway.sendMessageWithKeyboard(chatId, "pick one", List.empty).attempt.map { result =>
-          result must beLeft[Throwable].like { case e =>
-            e.getMessage must contain("400")
-          }
+          result must beLeft[Throwable](
+            TgError.UnexpectedStatus("sendMessage", StatusCode.BadRequest)
+          )
         }
     }
 
@@ -271,9 +311,9 @@ class TgGatewaySpec extends Specification with CatsEffect {
 
       "fails on error response" >>
         errorGateway.answerCallbackQuery("cb1").attempt.map { result =>
-          result must beLeft[Throwable].like { case e =>
-            e.getMessage must contain("400")
-          }
+          result must beLeft[Throwable](
+            TgError.UnexpectedStatus("answerCallbackQuery", StatusCode.BadRequest)
+          )
         }
     }
 
@@ -333,9 +373,19 @@ class TgGatewaySpec extends Specification with CatsEffect {
           .sendDocument(chatId, "f.csv", Array.emptyByteArray, "text/csv", None)
           .attempt
           .map { result =>
-            result must beLeft[Throwable].like { case e =>
-              e.getMessage must contain("400")
-            }
+            result must beLeft[Throwable](
+              TgError.UnexpectedStatus("sendDocument", StatusCode.BadRequest)
+            )
+          }
+
+      "reports the connection failure under the upload method" >>
+        connectionRefusedGateway
+          .sendDocument(chatId, "f.csv", Array.emptyByteArray, "text/csv", None)
+          .attempt
+          .map { result =>
+            result must beLeft[Throwable](
+              TgError.Unreachable("sendDocument", "connection failed (java.net.ConnectException)")
+            )
           }
     }
 
@@ -378,10 +428,62 @@ class TgGatewaySpec extends Specification with CatsEffect {
 
       "fails on error response" >>
         errorGateway.sendPhoto(chatId, "f.png", Array.emptyByteArray, None).attempt.map { result =>
-          result must beLeft[Throwable].like { case e =>
-            e.getMessage must contain("400")
+          result must beLeft[Throwable](
+            TgError.UnexpectedStatus("sendPhoto", StatusCode.BadRequest)
+          )
+        }
+    }
+
+    "a call that cannot reach Telegram" >> {
+      "fails with the Bot API method and the cause of the failure" >>
+        connectionRefusedGateway.getUpdates(0).attempt.map { result =>
+          result must beLeft[Throwable](
+            TgError.Unreachable("getUpdates", "connection failed (java.net.ConnectException)")
+          )
+        }
+
+      "keeps the token out of the error, its causes and its stack trace" >>
+        connectionRefusedGateway.getUpdates(0).attempt.map { result =>
+          result must beLeft[Throwable].like { case error =>
+            printed(error) must not(contain(TokenText))
           }
         }
+
+      "reports a safe read failure when the cause carries an encoded request URL" >>
+        unreachableGateway(
+          new IOException(s"no route to api.telegram.org/bot$EncodedToken/getUpdates")
+        )
+          .getUpdates(0)
+          .attempt
+          .map { result =>
+            result must beLeft[Throwable](
+              TgError.Unreachable("getUpdates", "response read failed (java.io.IOException)")
+            )
+          }
+    }
+
+    "logging" >> {
+      "limits call diagnostics to the method and status" >> {
+        val backend = SttpBackendStub[IO, Any](implicitly).whenAnyRequest
+          .thenRespond(s"""{"ok":true,"result":{"text":"$TokenText"}}""", StatusCode.Ok)
+
+        for {
+          recording <- LogFakes.recordingLogging
+          gateway = {
+            given Logging[IO] = recording
+            TgGatewayImpl.create[IO](token, backend)
+          }
+          _ <- gateway.sendMessage(chatId, TokenText)
+          _ <- gateway.sendDocument(chatId, "f.csv", Array.emptyByteArray, "text/csv", None)
+          entries <- recording.entries
+        } yield {
+          val logged = entries.mkString("\n")
+          (logged must contain("sendMessage | 200")) and
+            (logged must contain("sendDocument | 200")) and
+            (logged must not(contain(TokenText))) and
+            (logged must not(contain(EncodedToken)))
+        }
+      }
     }
   }
 }
