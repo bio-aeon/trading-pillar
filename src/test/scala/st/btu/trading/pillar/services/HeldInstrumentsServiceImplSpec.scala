@@ -8,7 +8,7 @@ import st.btu.trading.pillar.models.Account
 import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.market.*
 import st.btu.trading.pillar.storages.{AccountStorage, TickerSourceStorage, WatchlistStorage}
-import st.btu.trading.pillar.tax.TransferCost
+import st.btu.trading.pillar.tax.{TransferCost, TransferDisposal}
 import st.btu.trading.pillar.testkit.AnalyticsFakes.accountOperation
 import st.btu.trading.pillar.testkit.MarketDataFakes.{
   FakeTickerSourceStorage,
@@ -193,13 +193,15 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
     sources: MarketDataSources[IO],
     logging: Logging[IO] = plainLogging,
     rates: RateTickerConfig = noRates,
-    transferCosts: Map[AccountId, List[TransferCost]] = Map.empty
+    transferCosts: Map[AccountId, List[TransferCost]] = Map.empty,
+    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty
   ): IO[HeldInstrumentsService[IO]] = {
     implicit val clock: Clock[IO] = McpFakes.clockAt(now)
     implicit val logs: Logs[IO, IO] = Logs.const[IO, IO](logging)
     for {
       operationStorage <- AnalyticsFakes.accountOperationStorage(operations)
       costStorage <- TaxFakes.transferCostStorage(transferCosts)
+      disposalStorage <- TaxFakes.transferDisposalStorage(disposals)
       service <- HeldInstrumentsServiceImpl.create[IO, IO](
         accounts,
         operationStorage,
@@ -208,7 +210,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
         settings,
         directory,
         sources,
-        rates
+        rates,
+        disposalStorage
       )
     } yield service
   }
@@ -228,7 +231,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
     router: IO[MarketDataSources[IO]] = servingBoth,
     logging: Logging[IO] = plainLogging,
     rates: RateTickerConfig = noRates,
-    transferCosts: Map[AccountId, List[TransferCost]] = Map.empty
+    transferCosts: Map[AccountId, List[TransferCost]] = Map.empty,
+    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty
   ): IO[Fixture] =
     for {
       accountStorage <- AnalyticsFakes.accountStorage(accounts)
@@ -244,7 +248,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
         sources,
         logging,
         rates,
-        transferCosts
+        transferCosts,
+        disposals
       )
     } yield Fixture(watchlistStorage, settingsStorage, service)
 
@@ -708,6 +713,64 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
           } yield items must contain(
             exactly(held(binance, "BTCUSDC"), rate(binance, "USDCUSD=X", "USDC"))
           )
+        }
+
+        "are added only for a matching transfer of the account" >> {
+          val transfer = movedAtIb(ibkr, "OLD", -2).copy(
+            kind = OperationKind.SecurityOut,
+            currency = Currency("USD")
+          )
+          val entered = Map(
+            ibkr.id -> List(TransferDisposal(transfer.ref, 10, Currency("EUR"))),
+            tinkoff.id -> List(TransferDisposal(transfer.ref, 10, Currency("GBP")))
+          )
+          for {
+            f <- fixture(
+              List(tinkoff, ibkr),
+              operations = List(transfer),
+              rates = dollars,
+              disposals = entered
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must_== List(rate(ibkr, "EURUSD=X", "EUR"))
+        }
+
+        "ignore stale and invalid disposal marks" >> {
+          val transfer = moved(tinkoff, "UNKNOWN", -2).copy(
+            kind = OperationKind.SecurityOut,
+            currency = Currency("USD")
+          )
+          val marks = List(
+            TransferDisposal(OperationRef("missing"), 10, Currency("EUR")),
+            TransferDisposal(transfer.ref, -1, Currency("GBP"))
+          )
+          for {
+            f <- fixture(
+              operations = List(transfer),
+              rates = dollars,
+              disposals = Map(tinkoff.id -> marks)
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must beEmpty
+        }
+
+        "find a disposal on a transfer before the holdings window" >> {
+          val transfer = moved(tinkoff, "F1", -2).copy(
+            kind = OperationKind.SecurityOut,
+            occurredAt = Instant.parse("2000-01-01T00:00:00Z")
+          )
+          for {
+            f <- fixture(
+              operations = List(transfer),
+              rates = dollars,
+              disposals =
+                Map(tinkoff.id -> List(TransferDisposal(transfer.ref, 10, Currency("EUR"))))
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must_== List(rate(tinkoff, "EURUSD=X", "EUR"))
         }
 
         "are added for the currency of a cost entered for a transfer in, though no operation is in it" >> {

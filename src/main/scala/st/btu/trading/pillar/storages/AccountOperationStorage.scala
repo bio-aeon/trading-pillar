@@ -17,3 +17,13 @@ trait AccountOperationStorage[F[_]] {
     */
   def operations(accountId: AccountId, since: Instant, until: Instant): F[Vector[AccountOperation]]
 }
+
+object AccountOperationStorage {
+
+  /** Reads the account's retained history without a lower time bound. */
+  trait RetainedHistory[F[_]] extends AccountOperationStorage[F] {
+
+    /** Returns operations before `until`, oldest first and ordered by ref at the same instant. */
+    def operationsBefore(accountId: AccountId, until: Instant): F[Vector[AccountOperation]]
+  }
+}

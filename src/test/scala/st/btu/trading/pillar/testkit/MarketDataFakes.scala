@@ -224,7 +224,7 @@ object MarketDataFakes {
 
   // --- PriceHistoryStorage ---
 
-  trait FakePriceHistoryStorage extends PriceHistoryStorage[IO] {
+  trait FakePriceHistoryStorage extends PriceHistoryStorage.WithPrecedingBar[IO] {
     def allBars: IO[List[Bar]]
   }
 
@@ -242,6 +242,14 @@ object MarketDataFakes {
                 .filter(b => !b.date.isBefore(from) && !b.date.isAfter(to))
                 .sortBy(_.date.toEpochDay)
             )
+
+          def barsWithPrecedingBar(ticker: Ticker, source: Source, from: LocalDate, to: LocalDate)
+            : IO[List[Bar]] =
+            ref.get.map { all =>
+              val selected = all.getOrElse((ticker, source), Nil).sortBy(_.date.toEpochDay)
+              selected.filter(_.date.isBefore(from)).lastOption.toList ++
+                selected.filter(b => !b.date.isBefore(from) && !b.date.isAfter(to))
+            }
 
           def latestBars(ticker: Ticker, source: Source, limit: Int): IO[List[Bar]] =
             ref.get.map(

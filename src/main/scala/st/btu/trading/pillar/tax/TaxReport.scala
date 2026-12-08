@@ -58,7 +58,8 @@ object TaxReport {
     val base = config.baseCurrency
 
     def convert(amount: BigDecimal, currency: Currency, date: LocalDate): Option[BigDecimal] =
-      if (currency == base) Some(amount) else fxRate(currency, date).map(amount * _)
+      if (amount == Zero || currency == base) Some(amount)
+      else fxRate(currency, date).map(amount * _)
 
     val yearGains = ledger.realized.filter(_.sellDate.getYear == year)
 

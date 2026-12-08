@@ -74,6 +74,51 @@ class TaxLotsTransfersAndRewardsSpec extends Specification {
 
   "TaxLots" >> {
     "fifo" >> {
+      "a transfer out marked as a disposal" >> {
+        "consumes FIFO at the transfer and realizes on the entered date" >> {
+          val transfer = operation(OperationKind.SecurityOut, d1, -3)
+          val disposalDate = LocalDate.of(2025, 1, 2)
+          val ledger = TaxLots.fifo(
+            List(buy(d0, 2, 100), transfer, buy(d2, 2, 200)),
+            noTickers,
+            transferDisposals = List(TransferDisposal(transfer.ref, 90, eur, Some(disposalDate)))
+          )
+          ledger.realized.map(g => (g.sellDate, g.quantity, g.proceeds, g.costBasis)) must_==
+            List((disposalDate, BigDecimal(2), BigDecimal(90), Map(usdt -> BigDecimal(100))))
+          ledger.open(coin) must_== List(lot(coin, 2, 100, d2, usdt))
+        }
+
+        "realizes zero proceeds and the proportional cost of the units" >> {
+          val transfer = operation(OperationKind.SecurityOut, d1, -2)
+          val ledger = TaxLots.fifo(
+            List(buy(d0, 4, 200), transfer),
+            noTickers,
+            transferDisposals = List(TransferDisposal(transfer.ref, 0, eur))
+          )
+          ledger.realized.map(g => (g.sellDate, g.proceeds, g.costBasis)) must_==
+            List((d1, BigDecimal(0), Map(usdt -> BigDecimal(100))))
+          ledger.open(coin) must_== List(lot(coin, 2, 50, d0, usdt))
+        }
+
+        "ignores a disposal for a different ref" >> {
+          val transfer = operation(OperationKind.SecurityOut, d1, -2)
+          val disposal = TransferDisposal(OperationRef("other"), 50, eur)
+          TaxLots
+            .fifo(List(buy(d0, 4, 200), transfer), noTickers, transferDisposals = List(disposal))
+            .realized must beEmpty
+        }
+
+        "ignores a disposal for a pending transfer" >> {
+          val transfer =
+            operation(OperationKind.SecurityOut, d1, -2, state = OperationState.Pending)
+          val disposal = TransferDisposal(transfer.ref, 50, eur)
+          TaxLots
+            .fifo(List(buy(d0, 4, 200), transfer), noTickers, transferDisposals = List(disposal))
+            .realized must beEmpty
+        }
+
+      }
+
       "a transfer in with an entered cost" >> {
         "opens its lot at the cost per unit, in the currency of the cost" >> {
           val transfer = transferIn(d0, 4)

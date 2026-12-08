@@ -27,7 +27,8 @@ object TaxLots {
   def fifo(operations: List[AccountOperation], tickerOf: InstrumentKey => Option[Ticker],
            allocations: List[CorporateActionAllocation] = Nil,
            transferCosts: List[TransferCost] = Nil,
-           futures: Set[InstrumentKey] = Set.empty): LotLedger
+           futures: Set[InstrumentKey] = Set.empty,
+           transferDisposals: List[TransferDisposal] = Nil): LotLedger
 }
 ```
 
@@ -37,10 +38,10 @@ considered; everything else in `operations` is ignored, such as the legs of a cu
 that broker gives the instrument, so lots of instruments at different brokers never mix. `tickerOf`
 is a plain function so `TaxLots` itself never touches an `InstrumentDirectory` - the caller
 (`TaxServiceImpl`) resolves every instrument it sees to a ticker once, up front. `allocations`,
-`transferCosts` and `futures` are plain data for the same reason: see ["Spin-offs"](#spin-offs),
-["Transfers in with an entered cost"](#transfers-in-with-an-entered-cost) and
-["Futures"](#futures). Quantities are decimals, since an instrument can trade in fractions of a
-unit.
+`transferCosts`, `futures` and `transferDisposals` are plain data for the same reason. See
+["Spin-offs"](#spin-offs), ["Transfers in with an entered cost"](#transfers-in-with-an-entered-cost),
+["Futures"](#futures) and ["Transfers out marked as disposals"](#transfers-out-marked-as-disposals).
+Quantities are decimals, since an instrument can trade in fractions of a unit.
 
 The ledger is one chronological fold over the operations of every instrument of the account, since
 a conversion or a spin-off moves lots from one instrument to another. Its state is the open lots of
@@ -126,7 +127,7 @@ and the futures result counts it instead.
 | Operation kind | Effect |
 |---|---|
 | `sell` | consumes lots, and produces a `RealizedGain` |
-| `security_out` | consumes lots, and realizes nothing - see "Transfers out" below |
+| `security_out` | consumes lots, and realizes a gain only when marked as a disposal |
 
 Both consume the instrument's open lots oldest-first ("First In, First Out"), splitting the one lot
 that only partially covers the remainder. Exactly one `RealizedGain` is produced per sell
@@ -154,8 +155,8 @@ operation, always (and one per leg of a conversion that gave up units and was pa
   long-term exemption check is only as precise as this one blended number.
 
 **Transfers out**: a `security_out` consumes the oldest open lots of its instrument, as a sale
-does, but realizes no gain: the units left the account at their cost, and a transfer is not a
-disposal. It produces no `RealizedGain`, and a later sale is matched against the lots that remain.
+does. Without an entered disposal it realizes no gain; with one it produces a `RealizedGain` using
+the entered proceeds and disposal date. A later sale is matched against the lots that remain.
 The units beyond the open lots are added to `LotLedger.unmatched`, as for a sale. A transfer between
 two accounts of one owner would ideally carry the lots, with their cost and dates, to the receiving
 account; the library has no link across accounts to do that, so the receiving account's
@@ -527,6 +528,13 @@ object TaxServiceImpl {
                                  transferCosts: TransferCostStorage[F],
                                  directory: InstrumentDirectory[F], sources: MarketDataSources[F],
                                  priceHistory: PriceHistoryStorage[F], config: TaxConfig): TaxService[F]
+
+  def create[F[_]: Monad: Clock](operations: AccountOperationStorage.RetainedHistory[F],
+                                 allocations: CorporateActionAllocationStorage[F],
+                                 transferCosts: TransferCostStorage[F],
+                                 directory: InstrumentDirectory[F], sources: MarketDataSources[F],
+                                 priceHistory: PriceHistoryStorage.WithPrecedingBar[F], config: TaxConfig,
+                                 transferDisposals: TransferDisposalStorage[F]): TaxService[F]
 }
 ```
 
@@ -540,6 +548,10 @@ method. Both also read the account's [spin-off allocations](#spin-offs) from `al
 [entered transfer costs](#transfers-in-with-an-entered-cost) from `transferCosts`, and build the
 ledger with them.
 
+The overload with `transferDisposals` enables reporting on marked transfers out. For a report
+year with a matching disposal, the service replays retained operations so an earlier transfer or
+acquisition can contribute to the FIFO cost.
+
 Every instrument in the loaded operations is looked up through `InstrumentDirectory.byKey`, once
 per distinct instrument per call. The record gives its ticker, and whether it is a future (see
 ["Futures"](#futures)); an instrument the directory does not know is left out of the mapping, so it
@@ -548,13 +560,23 @@ per board: `openLots` returns the open lots of every instrument that maps to it,
 instrument order and then stably sorted by acquisition date, so the result is oldest first with
 same-day lots in instrument order.
 
-FX bars are loaded once per `annualReport` call, one `PriceHistoryStorage.bars` call per non-base
-currency actually present in the loaded operations or in the account's transfer costs (over the same
-20-year window), for that currency's rate ticker on the source the ticker is configured to use - see
-["FX conversion"](#fx-conversion). `TaxConfig.fxTickers` and
+`annualReport` reads each non-base currency's bars from the configured source for its rate ticker.
+The usual range covers the 20-year window. For a year with a matching disposal, the service also
+loads the proceeds currency, covers the disposal date and includes the last close before the range.
+A zero amount converts to zero without an exchange rate. See ["FX conversion"](#fx-conversion).
+`TaxConfig.fxTickers` and
 [`ValuationConfig.fxTickers`](analytics.md#portfolio-valuation) name a rate ticker for a currency
 whose rate is not the conventional pair.
 
 ## Commands
 
 See [`telegram-commands.md`](telegram-commands.md#tax) for `/tax (year)` and `/lots SYM`.
+
+## Transfers out marked as disposals
+
+A `TransferDisposal` names an executed, instrument-bearing `security_out` with a negative quantity
+by its operation ref and gives the total nonnegative proceeds and their currency. `disposedOn`
+selects the disposal date and defaults to the transfer's UTC date. FIFO consumes the units at the
+transfer's position in the operation history. The tax report records the gain and converts the
+proceeds and costs on the disposal date. `TransferDisposalStorage` supplies the records by account.
+Cash and holdings still come from the stored operations.

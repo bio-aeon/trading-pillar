@@ -38,8 +38,15 @@ object AnalyticsFakes {
   // oldest first, in ref order among those at the same instant.
   def accountOperationStorage(
     stored: List[AccountOperation] = List.empty
-  ): IO[AccountOperationStorage[IO]] =
-    IO.pure(new AccountOperationStorage[IO] {
+  ): IO[AccountOperationStorage.RetainedHistory[IO]] =
+    IO.pure(new AccountOperationStorage.RetainedHistory[IO] {
+      def operationsBefore(accountId: AccountId, until: Instant): IO[Vector[AccountOperation]] =
+        IO.pure(
+          stored
+            .filter(op => op.accountId == accountId && op.occurredAt.isBefore(until))
+            .sortBy(op => (op.occurredAt, op.ref.value))
+            .toVector
+        )
       def operations(
         accountId: AccountId,
         since: Instant,

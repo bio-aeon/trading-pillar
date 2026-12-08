@@ -76,13 +76,15 @@ class TaxServiceImplSpec extends Specification with CatsEffect {
     settings: List[TickerSource] = Nil,
     config: TaxConfig = TaxConfig(),
     allocations: List[CorporateActionAllocation] = Nil,
-    transferCosts: Map[AccountId, List[TransferCost]] = Map.empty
+    transferCosts: Map[AccountId, List[TransferCost]] = Map.empty,
+    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty
   ): IO[TaxService[IO]] =
     for {
       operations <- AnalyticsFakes.accountOperationStorage(ops)
       allocationStorage <-
         TaxFakes.corporateActionAllocationStorage(Map(accountId -> allocations))
       costStorage <- TaxFakes.transferCostStorage(transferCosts)
+      disposalStorage <- TaxFakes.transferDisposalStorage(disposals)
       instrumentDirectory <- MarketDataFakes.instrumentDirectory(directory)
       priceHistory <- MarketDataFakes.priceHistoryStorage(bars)
       sources <- MarketDataFakes.marketDataSources(settings = settings)
@@ -93,11 +95,82 @@ class TaxServiceImplSpec extends Specification with CatsEffect {
       instrumentDirectory,
       sources,
       priceHistory,
-      config
+      config,
+      disposalStorage
     )
 
   "TaxServiceImpl" >> {
     "annualReport" >> {
+
+      "reports entered proceeds in the disposal year using that day's exchange rate" >> {
+        val disposalDate = LocalDate.of(2025, 1, 2)
+        val instrument = "FIGI1"
+        val transfer =
+          op(OperationKind.SecurityOut, 0, LocalDate.of(2024, 12, 31), Some(instrument), -2)
+        val ops =
+          List(op(OperationKind.Buy, -100, LocalDate.of(2024, 1, 1), Some(instrument), 2), transfer)
+        val disposal = TransferDisposal(transfer.ref, 10, eur, Some(disposalDate))
+        val rates = List(fxBar(Ticker("EURRUB=X"), disposalDate, 20))
+        for {
+          service <- build(ops, bars = rates, disposals = Map(accountId -> List(disposal)))
+          earlier <- service.annualReport(accountId, 2024)
+          report <- service.annualReport(accountId, 2025)
+        } yield {
+          earlier.realizedGains must_== BigDecimal(0)
+          report.realizedGains must_== BigDecimal(100)
+          report.unconverted must_== 0
+        }
+      }
+
+      "uses retained lots and the preceding rate for an older transfer" >> {
+        val transfer = op(OperationKind.SecurityOut, 0, LocalDate.of(1999, 1, 1), Some("FIGI1"), -2)
+        val ops =
+          List(op(OperationKind.Buy, -100, LocalDate.of(1998, 1, 1), Some("FIGI1"), 2), transfer)
+        val date = LocalDate.of(2000, 1, 7)
+        val disposal = TransferDisposal(transfer.ref, 10, eur, Some(date))
+        val rates = List(
+          fxBar(Ticker("EURRUB=X"), LocalDate.of(1999, 10, 1), 20),
+          fxBar(Ticker("EURRUB=X"), LocalDate.of(2000, 1, 6), 99, Source.Tinkoff)
+        )
+        for {
+          service <- build(ops, bars = rates, disposals = Map(accountId -> List(disposal)))
+          report <- service.annualReport(accountId, 2000)
+        } yield {
+          report.realizedGains must_== BigDecimal(100)
+          report.unconverted must_== 0
+        }
+      }
+
+      "reports zero foreign proceeds without requiring a rate" >> {
+        val transfer = op(OperationKind.SecurityOut, 0, LocalDate.of(2024, 1, 1), Some("FIGI1"), -2)
+        val ops =
+          List(op(OperationKind.Buy, -100, LocalDate.of(2023, 1, 1), Some("FIGI1"), 2), transfer)
+        for {
+          service <- build(
+            ops,
+            disposals = Map(accountId -> List(TransferDisposal(transfer.ref, 0, eur)))
+          )
+          report <- service.annualReport(accountId, 2024)
+        } yield {
+          report.realizedGains must_== BigDecimal(-100)
+          report.unconverted must_== 0
+        }
+      }
+
+      "ignores a disposal entered for another account" >> {
+        val disposalDate = LocalDate.of(2025, 1, 2)
+        val instrument = "FIGI1"
+        val transfer =
+          op(OperationKind.SecurityOut, 0, LocalDate.of(2024, 12, 31), Some(instrument), -2)
+        val ops =
+          List(op(OperationKind.Buy, -100, LocalDate.of(2024, 1, 1), Some(instrument), 2), transfer)
+        val disposal = TransferDisposal(transfer.ref, 10, eur, Some(disposalDate))
+        val rates = List(fxBar(Ticker("EURRUB=X"), disposalDate, 20))
+        for {
+          service <- build(ops, bars = rates, disposals = Map(AccountId(2) -> List(disposal)))
+          report <- service.annualReport(accountId, 2025)
+        } yield report.realizedGains must_== BigDecimal(0)
+      }
 
       "builds the ledger from stored operations and reports gains, dividends and withheld tax" >> {
         val ops = List(

@@ -244,6 +244,10 @@ state.
 `operations` returns the operations that occurred from `since` (inclusive) until `until`
 (exclusive), oldest first, and in `ref` order among those at the same instant.
 
+`AccountOperationStorage.RetainedHistory` adds `operationsBefore(accountId, until)`. It returns
+the account's full retained history before `until`, in the same order. Disposal reporting uses
+this history to recover earlier transfers, acquisitions and corporate actions.
+
 An `AccountOperation` names the broker's record it was translated from through its `ref`, which
 is unique within the account and built from the raw record's own key (for Tinkoff, the operation's
 id and type, joined with a slash; for Interactive Brokers, the row's section and transaction id,
@@ -289,6 +293,11 @@ such as `price_history` with `symbol`, `date`, `source` (`yahoo` | `tinkoff` | `
 `Source` values), `open`, `high`, `low`, `close`, `adj_close`, `volume` and a unique key on
 `(symbol, date, source)`. The five price columns are fixed-point decimals with 18 decimal places,
 since a coin can be priced far below a cent and the library keeps every digit of a price it reads.
+
+`PriceHistoryStorage.WithPrecedingBar` adds `barsWithPrecedingBar(ticker, source, from, to)`.
+It returns the inclusive range and the latest available bar strictly before `from`, in date order.
+Every bar comes from the requested ticker and source. Tax reporting uses the preceding close
+when a disposal date at the range boundary falls between trading days.
 
 ## `InstrumentStorage[F[_]]`
 
@@ -624,6 +633,14 @@ fraction, so `0.2` is a fifth of the cost; a fixed-point decimal), `created_at`,
 `(account_id, group_ref, instrument_broker, instrument_id)`. The tax lots keep a fraction within 0
 and 1 and scale the fractions of one group down when they add up to more than 1, so a store that
 refuses such values loses nothing.
+
+## `TransferDisposalStorage[F[_]]`
+
+`byAccount(accountId)` returns the owner's transfer disposal records for that account, at most one
+per operation ref, in no particular order. Each carries the total nonnegative proceeds, currency,
+and optional disposal date. The ref survives replacement of the translated operation. A record
+applies to an executed `security_out` with an instrument and a negative quantity. The tax service
+and watchlist discover exchange rates from the disposals that match eligible transfers.
 
 ## `TransferCostStorage[F[_]]`
 

@@ -23,3 +23,18 @@ trait PriceHistoryStorage[F[_]] {
     */
   def upsertBars(bars: List[Bar]): F[Int]
 }
+
+object PriceHistoryStorage {
+
+  /** Reads a range together with its preceding retained bar. */
+  trait WithPrecedingBar[F[_]] extends PriceHistoryStorage[F] {
+
+    /** Returns the inclusive range and the latest strictly earlier bar, in chronological order. */
+    def barsWithPrecedingBar(
+      ticker: Ticker,
+      source: Source,
+      from: LocalDate,
+      to: LocalDate
+    ): F[List[Bar]]
+  }
+}

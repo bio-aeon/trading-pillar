@@ -1,9 +1,13 @@
 package st.btu.trading.pillar.testkit
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import st.btu.trading.pillar.models.domain.{AccountId, Currency, InstrumentKey}
 import st.btu.trading.pillar.models.market.Ticker
-import st.btu.trading.pillar.storages.{CorporateActionAllocationStorage, TransferCostStorage}
+import st.btu.trading.pillar.storages.{
+  CorporateActionAllocationStorage,
+  TransferCostStorage,
+  TransferDisposalStorage
+}
 import st.btu.trading.pillar.tax.*
 
 import java.time.LocalDate
@@ -83,6 +87,16 @@ object TaxFakes {
       def byAccount(accountId: AccountId): IO[List[TransferCost]] =
         IO.pure(costs.getOrElse(accountId, Nil))
     })
+
+  def transferDisposalStorage(
+    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty
+  ): IO[TransferDisposalStorage[IO]] =
+    Ref.of[IO, Map[AccountId, List[TransferDisposal]]](disposals).map { state =>
+      new TransferDisposalStorage[IO] {
+        def byAccount(accountId: AccountId): IO[List[TransferDisposal]] =
+          state.get.map(_.getOrElse(accountId, Nil))
+      }
+    }
 
   trait FakeCorporateActionAllocationStorage extends CorporateActionAllocationStorage[IO]
 

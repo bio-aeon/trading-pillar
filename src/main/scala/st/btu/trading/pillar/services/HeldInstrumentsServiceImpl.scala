@@ -17,11 +17,11 @@ import st.btu.trading.pillar.models.market.*
 import st.btu.trading.pillar.services.HeldInstrumentPricing.Outcome
 import st.btu.trading.pillar.services.commands.SourceSettings
 import st.btu.trading.pillar.storages.*
-import st.btu.trading.pillar.tax.TransferCost
+import st.btu.trading.pillar.tax.{TransferCost, TransferDisposal}
 import tofu.logging.{Logging, Logs}
 import tofu.syntax.logging.*
 
-import java.time.{LocalDate, ZonedDateTime}
+import java.time.{Instant, LocalDate, ZonedDateTime}
 
 final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
   accounts: AccountStorage[F],
@@ -31,7 +31,8 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
   tickerSources: TickerSourceStorage[F],
   directory: InstrumentDirectory[F],
   sources: MarketDataSources[F],
-  rates: RateTickerConfig
+  rates: RateTickerConfig,
+  disposalInputs: Option[HeldInstrumentsServiceImpl.DisposalInputs[F]]
 )(implicit F: MonadThrow[F], clock: Clock[F])
     extends HeldInstrumentsService[F] {
   import HeldInstrumentsServiceImpl.*
@@ -58,12 +59,74 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
       instruments = held.filterNot(_.expiredOn(today))
       _ <- removeExpiredFutures(account.id, history, held, instruments, today)
       costs <- transferCosts.byAccount(account.id)
+      disposalCurrencies <- disposalInputs.fold(F.pure(Set.empty[Currency])) { inputs =>
+        for {
+          disposals <- inputs.storage.byAccount(account.id)
+          currencies <- disposalCurrenciesOf(
+            account.id,
+            now.toInstant,
+            history,
+            held,
+            disposals,
+            inputs.retained
+          )
+        } yield currencies
+      }
       listed <- watchlist.byAccount(account.id).map(_.map(_.ticker).toSet)
       // Two instruments can share a ticker, such as one listed on two boards: the first stands.
       _ <- instruments.distinctBy(_.ticker).traverse_(watch(account.id, listed, now, _))
-      _ <- addRateTickers(account.id, currenciesOf(history, instruments, costs), now)
+      _ <- addRateTickers(
+        account.id,
+        currenciesOf(history, instruments, costs) ++ disposalCurrencies,
+        now
+      )
     } yield ()
   }
+
+  private def disposalCurrenciesOf(
+    accountId: AccountId,
+    until: Instant,
+    history: Iterable[AccountOperation],
+    held: List[BrokerInstrument],
+    disposals: List[TransferDisposal],
+    retained: AccountOperationStorage.RetainedHistory[F]
+  ): F[Set[Currency]] =
+    if (disposals.isEmpty) F.pure(Set.empty)
+    else {
+      val requested = disposals.iterator.map(_.ref).toSet
+      val bounded = history.iterator.filter(op => requested(op.ref)).map(op => op.ref -> op).toMap
+      val selected =
+        if (requested.subsetOf(bounded.keySet)) F.pure(bounded)
+        else
+          retained
+            .operationsBefore(accountId, until)
+            .map(_.iterator.filter(op => requested(op.ref)).map(op => op.ref -> op).toMap)
+      selected.flatMap { ops =>
+        val matched = disposals.flatMap(disposal =>
+          ops
+            .get(disposal.ref)
+            .filter(disposal.matches)
+            .flatMap(_.instrument)
+            .map(_ -> disposal)
+        )
+        val known = held.map(record => record.instrument -> record).toMap
+        matched
+          .map(_._1)
+          .distinct
+          .traverse { key =>
+            known
+              .get(key)
+              .fold(lookUp(accountId, key))(record => F.pure(Some(record)))
+              .map(key -> _)
+          }
+          .map { records =>
+            val futures = records.collect {
+              case (key, Some(record)) if record.isFuture => key
+            }.toSet
+            matched.collect { case (key, disposal) if !futures(key) => disposal.currency }.toSet
+          }
+      }
+    }
 
   // Takes off the watchlist the entries this step added for a future the account traded and that
   // has expired, held or not. The traded instruments are looked up only when an entry with the held
@@ -194,6 +257,11 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
 
 object HeldInstrumentsServiceImpl {
 
+  private final case class DisposalInputs[F[_]](
+    retained: AccountOperationStorage.RetainedHistory[F],
+    storage: TransferDisposalStorage[F]
+  )
+
   private val HeldNote = "Added because the account holds it"
   private val RateNotePrefix = "Added for the exchange rate of "
 
@@ -204,9 +272,9 @@ object HeldInstrumentsServiceImpl {
     * from their executed operations in `operations`, resolves them through `directory`, and writes
     * to `watchlist` and `tickerSources`. It gives a ticker a source setting only for a source that
     * `sources` serves. It also puts on each watchlist the rate tickers that `rates` describes the
-    * account's currencies need, among them the currencies of the costs in `transferCosts`. A
-    * futures contract that has expired is not held: it is not watched, and the watchlist entry this
-    * service added for it is removed once the account has traded it.
+    * account's currencies need, among them the currencies in `transferCosts`. A futures contract
+    * that has expired is not held: it is not watched, and the watchlist entry this service added
+    * for it is removed once the account has traded it.
     */
   def create[I[_]: Functor, F[_]: MonadThrow: Clock](
     accounts: AccountStorage[F],
@@ -217,6 +285,53 @@ object HeldInstrumentsServiceImpl {
     directory: InstrumentDirectory[F],
     sources: MarketDataSources[F],
     rates: RateTickerConfig
+  )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
+    make(
+      accounts,
+      operations,
+      transferCosts,
+      watchlist,
+      tickerSources,
+      directory,
+      sources,
+      rates,
+      None
+    )
+
+  /** Also discovers rates for valid disposal records, including transfers in retained history. */
+  def create[I[_]: Functor, F[_]: MonadThrow: Clock](
+    accounts: AccountStorage[F],
+    operations: AccountOperationStorage.RetainedHistory[F],
+    transferCosts: TransferCostStorage[F],
+    watchlist: WatchlistStorage[F],
+    tickerSources: TickerSourceStorage[F],
+    directory: InstrumentDirectory[F],
+    sources: MarketDataSources[F],
+    rates: RateTickerConfig,
+    transferDisposals: TransferDisposalStorage[F]
+  )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
+    make(
+      accounts,
+      operations,
+      transferCosts,
+      watchlist,
+      tickerSources,
+      directory,
+      sources,
+      rates,
+      Some(DisposalInputs(operations, transferDisposals))
+    )
+
+  private def make[I[_]: Functor, F[_]: MonadThrow: Clock](
+    accounts: AccountStorage[F],
+    operations: AccountOperationStorage[F],
+    transferCosts: TransferCostStorage[F],
+    watchlist: WatchlistStorage[F],
+    tickerSources: TickerSourceStorage[F],
+    directory: InstrumentDirectory[F],
+    sources: MarketDataSources[F],
+    rates: RateTickerConfig,
+    disposalInputs: Option[DisposalInputs[F]]
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     logs
       .forService[HeldInstrumentsService[F]]
@@ -229,7 +344,8 @@ object HeldInstrumentsServiceImpl {
           tickerSources,
           directory,
           sources,
-          rates
+          rates,
+          disposalInputs
         )
       )
 }

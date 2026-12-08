@@ -13,8 +13,8 @@ import scala.math.BigDecimal.RoundingMode
 /** Pure FIFO cost-basis engine over an account's executed operations. One `Lot` is opened per buy,
   * security-transfer-in, stock dividend or reward operation that added units; a sell consumes the
   * oldest open lots first, partially when the sell falls inside a lot, and always produces exactly
-  * one `RealizedGain`. A security transfer out consumes the oldest open lots the same way but
-  * realizes nothing: the units left the account at their cost, and a transfer is not a disposal.
+  * one `RealizedGain`. A security transfer out consumes the oldest open lots the same way and
+  * realizes a gain only when its ref has entered disposal proceeds.
   *
   * A lot keeps its cost in the currencies it was paid in, and a sale reports the cost of the lots
   * it consumed in those currencies, for the report to convert on the day of the sale.
@@ -48,6 +48,9 @@ object TaxLots {
     *   what the owner paid for the units of a transfer in, by the operation's `ref`: its lot costs
     *   that, in the currency of the cost, and is acquired on the day the cost gives where it gives
     *   one; a transfer in with none costs its own price
+    * @param transferDisposals
+    *   proceeds and optional disposal dates for executed transfers out, by operation ref; units are
+    *   consumed at the transfer and the gain is dated by the disposal
     * @param futures
     *   the instruments that are futures: their operations open, consume and carry no lot, realize
     *   no gain and leave nothing unmatched, and their fees join no fee pool
@@ -57,7 +60,8 @@ object TaxLots {
     tickerOf: InstrumentKey => Option[Ticker],
     allocations: List[CorporateActionAllocation] = Nil,
     transferCosts: List[TransferCost] = Nil,
-    futures: Set[InstrumentKey] = Set.empty
+    futures: Set[InstrumentKey] = Set.empty,
+    transferDisposals: List[TransferDisposal] = Nil
   ): LotLedger = {
     // One chronological order for the whole account: the operation's instant, then its ref as a
     // tiebreaker for same-instant operations.
@@ -71,7 +75,8 @@ object TaxLots {
         FeePools.of(ordered),
         tickerOf,
         allocations,
-        transferCosts.map(cost => cost.ref -> cost).toMap
+        transferCosts.map(cost => cost.ref -> cost).toMap,
+        transferDisposals.map(disposal => disposal.ref -> disposal).toMap
       )
     val end = stepsOf(ordered).foldLeft(State.empty)(fold(_, _))
 
@@ -259,7 +264,8 @@ object TaxLots {
     fees: FeePools,
     tickerOf: InstrumentKey => Option[Ticker],
     allocations: List[CorporateActionAllocation],
-    transferCosts: Map[OperationRef, TransferCost]
+    transferCosts: Map[OperationRef, TransferCost],
+    transferDisposals: Map[OperationRef, TransferDisposal]
   ) {
 
     def apply(state: State, step: Step): State =
@@ -279,26 +285,30 @@ object TaxLots {
         case OperationKind.SecurityIn =>
           state.withLot(transferredIn(entry))
         case OperationKind.Sell =>
-          val sold = op.quantity.abs
           val shares = fees.sellShares(entry)
-          val proceeds = op.amount.abs - shares.getOrElse(op.currency, Zero)
-          val (consumed, remaining) = state.consume(instrument, sold)
-          val matchedQty = consumed.iterator.map(_.quantity).sum
-          val costBasis = costOf(consumed).plus(shares.removed(op.currency))
-          remaining.withRealized(
-            RealizedGain(
-              instrument,
-              tickerOf(instrument),
-              date,
-              matchedQty,
-              op.currency,
-              proceeds,
-              costBasis,
-              holdingDaysOf(consumed, date, matchedQty)
-            )
+          realize(
+            state,
+            entry,
+            date,
+            op.currency,
+            op.amount.abs - shares.getOrElse(op.currency, Zero),
+            shares.removed(op.currency)
           )
         case OperationKind.SecurityOut =>
-          state.consume(instrument, op.quantity.abs)._2
+          transferDisposals
+            .get(op.ref)
+            .filter(_.matches(op)) match {
+            case Some(disposal) =>
+              realize(
+                state,
+                entry,
+                disposal.disposedOn.getOrElse(date),
+                disposal.currency,
+                disposal.proceeds,
+                Costs.Free
+              )
+            case None => state.consume(instrument, op.quantity.abs)._2
+          }
         case OperationKind.Split =>
           split(state, instrument, op.quantity, date)
         case OperationKind.StockDividend | OperationKind.Reward =>
@@ -314,6 +324,31 @@ object TaxLots {
             OperationKind.Exchange | OperationKind.VariationMargin | OperationKind.Other =>
           state
       }
+    }
+
+    private def realize(
+      state: State,
+      entry: OnInstrument,
+      date: LocalDate,
+      currency: Currency,
+      proceeds: BigDecimal,
+      extraCost: Map[Currency, BigDecimal]
+    ): State = {
+      val instrument = entry.instrument
+      val (consumed, remaining) = state.consume(instrument, entry.operation.quantity.abs)
+      val matchedQty = consumed.iterator.map(_.quantity).sum
+      remaining.withRealized(
+        RealizedGain(
+          instrument,
+          tickerOf(instrument),
+          date,
+          matchedQty,
+          currency,
+          proceeds,
+          costOf(consumed).plus(extraCost),
+          holdingDaysOf(consumed, date, matchedQty)
+        )
+      )
     }
 
     private def transferredIn(entry: OnInstrument): Lot = {
