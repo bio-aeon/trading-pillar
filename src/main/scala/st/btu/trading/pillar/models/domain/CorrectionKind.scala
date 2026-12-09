@@ -38,6 +38,12 @@ object CorrectionKind extends StringEnum[CorrectionKind] {
   /** A charge the broker made but did not report: one `fee` operation. */
   case object Fee extends OfCash("fee")
 
+  /** Tax withheld or refunded that the broker did not report. */
+  case object Tax extends OfCash("tax")
+
+  /** Income transferred or reimbursed under a REPO transaction. */
+  case object RepoIncome extends OfCash("repo_income")
+
   /** Cash the broker paid or charged that no other kind describes: one `other` operation. */
   case object Other extends OfCash("other")
 

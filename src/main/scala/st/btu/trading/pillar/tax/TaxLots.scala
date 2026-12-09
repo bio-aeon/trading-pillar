@@ -321,7 +321,8 @@ object TaxLots {
           together(state, date, List(entry))
         case OperationKind.Deposit | OperationKind.Withdrawal | OperationKind.Dividend |
             OperationKind.Coupon | OperationKind.Interest | OperationKind.Fee | OperationKind.Tax |
-            OperationKind.Exchange | OperationKind.VariationMargin | OperationKind.Other =>
+            OperationKind.Exchange | OperationKind.VariationMargin | OperationKind.RepoIncome |
+            OperationKind.Other =>
           state
       }
     }

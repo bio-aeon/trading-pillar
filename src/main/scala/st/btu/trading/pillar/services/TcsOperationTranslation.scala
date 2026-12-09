@@ -172,7 +172,7 @@ object TcsOperationTranslation {
           OperationKind.Coupon | OperationKind.Interest | OperationKind.Fee | OperationKind.Tax |
           OperationKind.Exchange | OperationKind.Split | OperationKind.Conversion |
           OperationKind.Spinoff | OperationKind.StockDividend | OperationKind.Reward |
-          OperationKind.VariationMargin | OperationKind.Other =>
+          OperationKind.VariationMargin | OperationKind.RepoIncome | OperationKind.Other =>
         BigDecimal(0)
     }
 }

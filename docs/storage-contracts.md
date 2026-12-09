@@ -259,7 +259,8 @@ Binance, the record's source and record id, such as `trade/BTCUSDC/28457`, with 
 for the operation). The kind `reward` is units of an instrument, or cash, received as income outside
 a trade, such as a distribution or an airdrop: with an instrument its `quantity` is the units
 received and its `price` their market value per unit where it is known, and without one its
-`amount` is the cash received. The kind `variation_margin` is the settlement into cash of a futures
+`amount` is the cash received. The kind `repo_income` records cash income transferred or
+reimbursed under a REPO transaction, separately from dividends and interest. The kind `variation_margin` is the settlement into cash of a futures
 position's gain or loss: its `amount` is the cash credited (positive) or debited (negative), its
 `quantity` is zero, and it names the contract as its instrument where the broker says which one. The
 buy or sell of a futures contract has an `amount` of zero, so the margin carries the whole gain or
@@ -684,8 +685,8 @@ the operations it stands for. A `CorrectionChange.Units`, of a kind of `Correcti
 (`conversion`, `split`, `spinoff` or `removal`), has at least one leg and is one operation for each,
 of kind `conversion`, `split`, `spinoff` or `security_out`, sharing the group
 `correction:<entry id>`, with the entry's cash on the leg that gives units up with the lowest id. A
-`CorrectionChange.Cash`, of a kind of `CorrectionKind.OfCash` (`variation_margin`, `fee` or
-`other`), is one operation of its amount, with no instrument. Every operation is executed at the
+`CorrectionChange.Cash`, of a kind of `CorrectionKind.OfCash` (`variation_margin`, `fee`, `tax`,
+`repo_income` or `other`), is one operation of its amount, with no instrument. Every operation is executed at the
 entry's `effectiveAt`, in its `currency`, with the broker type `correction <kind>`, and its `ref`
 starts with `CorrectionEntry.RefPrefix`, `correction:`, as no broker's own ref does.
 

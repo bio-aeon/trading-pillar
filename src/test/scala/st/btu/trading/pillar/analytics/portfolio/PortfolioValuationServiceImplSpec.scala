@@ -341,6 +341,21 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
           }
         }
 
+        "counts REPO income in value without increasing invested cash" >> {
+          val d1 = d0.plusDays(1)
+          val ops = List(
+            deposit(d0, 1000),
+            accountOperation(accountId, OperationKind.RepoIncome, 25, at(d1))
+          )
+          for {
+            service <- buildService(ops)
+            series <- service.dailySeries(accountId, d0, d1)
+          } yield series.points.map(p => (p.date, p.value, p.invested, p.cashFlow)) must_== Vector(
+            (d0, BigDecimal(1000), BigDecimal(1000), BigDecimal(1000)),
+            (d1, BigDecimal(1025), BigDecimal(1000), BigDecimal(0))
+          )
+        }
+
         "keeps the legs of a currency exchange in the cash of each currency, without counting them as invested" >> {
           val ops = List(
             deposit(d0, 1000),

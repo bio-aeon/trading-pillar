@@ -71,6 +71,8 @@ private[pillar] object CorrectionTranslation {
       case CorrectionKind.Removal => OperationKind.SecurityOut
       case CorrectionKind.VariationMargin => OperationKind.VariationMargin
       case CorrectionKind.Fee => OperationKind.Fee
+      case CorrectionKind.Tax => OperationKind.Tax
+      case CorrectionKind.RepoIncome => OperationKind.RepoIncome
       case CorrectionKind.Other => OperationKind.Other
     }
 }

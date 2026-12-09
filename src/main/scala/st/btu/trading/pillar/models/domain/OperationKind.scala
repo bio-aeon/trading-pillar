@@ -43,6 +43,9 @@ object OperationKind extends StringEnum[OperationKind] {
   /** Tax withheld by the broker, or the refund or correction of tax withheld earlier. */
   case object Tax extends OperationKind("tax")
 
+  /** Cash income transferred or reimbursed under a REPO transaction. */
+  case object RepoIncome extends OperationKind("repo_income")
+
   /** One leg of a currency conversion: cash in one currency with no position. A conversion is two
     * exchange operations, one per currency, whose amounts have opposite signs.
     */

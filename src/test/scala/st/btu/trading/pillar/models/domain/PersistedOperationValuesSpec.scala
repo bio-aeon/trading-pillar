@@ -26,6 +26,7 @@ class PersistedOperationValuesSpec extends Specification {
           "interest",
           "fee",
           "tax",
+          "repo_income",
           "exchange",
           "split",
           "conversion",

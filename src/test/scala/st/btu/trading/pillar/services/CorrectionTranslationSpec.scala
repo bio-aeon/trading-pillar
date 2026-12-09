@@ -125,6 +125,49 @@ class CorrectionTranslationSpec extends Specification {
         )
       }
 
+      "records withheld tax as a cash debit" >> {
+        CorrectionTranslation.translate(ofCash(CorrectionKind.Tax, BigDecimal("-1971"))) must_==
+          List(
+            AccountOperation(
+              accountId,
+              OperationRef("correction:12"),
+              OperationKind.Tax,
+              OperationState.Executed,
+              effectiveAt,
+              None,
+              0,
+              None,
+              BigDecimal("-1971"),
+              rub,
+              BrokerOperationType("correction tax"),
+              None
+            )
+          )
+      }
+
+      "records REPO income as a cash credit in its currency" >> {
+        val usd = Currency("USD")
+        val income = ofCash(CorrectionKind.RepoIncome, BigDecimal("0.44")).copy(currency = usd)
+
+        CorrectionTranslation.translate(income) must_==
+          List(
+            AccountOperation(
+              accountId,
+              OperationRef("correction:12"),
+              OperationKind.RepoIncome,
+              OperationState.Executed,
+              effectiveAt,
+              None,
+              0,
+              None,
+              BigDecimal("0.44"),
+              usd,
+              BrokerOperationType("correction repo_income"),
+              None
+            )
+          )
+      }
+
       "turns a fee and other cash into a fee and an other operation" >> {
         List(CorrectionKind.Fee, CorrectionKind.Other).map(kind =>
           CorrectionTranslation.translate(ofCash(kind, -5)).map(_.kind)
