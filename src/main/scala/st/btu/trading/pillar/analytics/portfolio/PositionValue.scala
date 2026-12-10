@@ -2,6 +2,7 @@ package st.btu.trading.pillar.analytics.portfolio
 
 import st.btu.trading.pillar.models.domain.{Currency, InstrumentKey}
 import st.btu.trading.pillar.models.market.{Source, Ticker}
+import java.time.LocalDate
 
 /** `ticker`/`name`/`instrumentType`/`currency`/`source` are `None` together only when `instrument`
   * is unmapped, and `exchange` is also `None` for a mapped position whose ticker has no stored
@@ -30,10 +31,13 @@ import st.btu.trading.pillar.models.market.{Source, Ticker}
   *   zero-total snapshot
   * @param dayReturn
   *   the last close over the close of the bar before it, minus 1, as a fraction (`0.02` is +2%), in
-  *   the position's own `currency`; both closes are on or before the snapshot date, and the field
-  *   is `None` without two of them or when the earlier one is not positive
+  *   the position's own `currency`; both closes are in the configured lookback window and on or
+  *   before the snapshot date. The field is `None` without two such closes or when the earlier one
+  *   is not positive
   * @param future
   *   the exposure of a futures contract, `Some` for every future and `None` for any other position
+  * @param priceDate
+  *   the date of the close used for `price`, or `None` when no close is available
   */
 final case class PositionValue(
   instrument: InstrumentKey,
@@ -48,5 +52,6 @@ final case class PositionValue(
   value: Option[BigDecimal],
   weight: Option[BigDecimal],
   dayReturn: Option[BigDecimal],
-  future: Option[FutureExposure]
+  future: Option[FutureExposure],
+  priceDate: Option[LocalDate] = None
 )

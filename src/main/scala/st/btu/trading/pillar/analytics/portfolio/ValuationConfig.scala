@@ -15,9 +15,13 @@ import st.btu.trading.pillar.models.market.Ticker
   * @param priceLookback
   *   how many days before `from` bars are additionally fetched, so a position priced at `from` can
   *   still carry forward a close from just before the requested window
+  * @param recomputeDays
+  *   the rolling recomputation span in days, when replayed dates must use their original price
+  *   windows
   */
 final case class ValuationConfig(
   baseCurrency: Currency = Currency("RUB"),
   fxTickers: Map[Currency, Ticker] = Map.empty,
-  priceLookback: Int = 10
+  priceLookback: Int = 10,
+  recomputeDays: Option[Int] = None
 )

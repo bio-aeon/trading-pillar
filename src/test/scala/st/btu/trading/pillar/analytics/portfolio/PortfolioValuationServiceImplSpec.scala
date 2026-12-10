@@ -2,7 +2,9 @@ package st.btu.trading.pillar.analytics.portfolio
 
 import cats.effect.IO
 import cats.effect.testing.specs2.CatsEffect
+import cats.syntax.foldable.*
 import org.specs2.mutable.Specification
+import st.btu.trading.pillar.gateways.{MarketDataSource, TinkoffBoards}
 import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.domain.BrokerInstrumentId.value
 import st.btu.trading.pillar.models.market.*
@@ -21,6 +23,11 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
   private val usdRub = Ticker("USDRUB=X")
   private val usdOnMoex = Ticker("USD000UTSTOM")
   private val sfh7 = Ticker("SFH7")
+  private val defaultBoard = ClassCode("TQBR")
+  private val boards = new TinkoffBoards[IO] {
+    def onBoard(code: Option[ClassCode]): MarketDataSource[IO] =
+      MarketDataFakes.OriginView(SourceSetting.Tinkoff(Some(code.getOrElse(defaultBoard))))
+  }
 
   private val sfm7 = Ticker("SFM7")
   private val expirationDay = LocalDate.of(2027, 3, 18)
@@ -191,12 +198,128 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
       instrumentDirectory <- MarketDataFakes.instrumentDirectory(directory)
       instrumentStorage <- MarketDataFakes.instrumentStorage(instruments)
       priceHistory <- MarketDataFakes.priceHistoryStorage(bars)
-      sources <- MarketDataFakes.marketDataSources(settings = settings)
+      _ <- bars.traverse_ { bar =>
+        val origin = bar.source match {
+          case Source.Yahoo => SourceSetting.Yahoo(None)
+          case Source.Tinkoff => SourceSetting.Tinkoff(Some(defaultBoard))
+          case Source.Binance => SourceSetting.Binance
+        }
+        priceHistory.upsertBarsAtOrigin(origin, List(bar))
+      }
+      sources <- MarketDataFakes.marketDataSources(
+        yahoo = Some(MarketDataFakes.symbolViews),
+        tinkoff = Some(boards),
+        binance = Some(MarketDataFakes.OriginView(SourceSetting.Binance)),
+        settings = settings
+      )
     } yield PortfolioValuationServiceImpl
-      .create[IO](opStorage, instrumentDirectory, instrumentStorage, sources, priceHistory, config)
+      .createWithPrecedingBar[IO](
+        opStorage,
+        instrumentDirectory,
+        instrumentStorage,
+        sources,
+        priceHistory,
+        config
+      )
 
   "PortfolioValuationServiceImpl" >> {
     "dailySeries" >> {
+
+      "keeps a replayed day's value equal to its rolling-window value" >> {
+        val start = LocalDate.of(2026, 1, 1)
+        val day = start.plusDays(20)
+        val ticker = Ticker("AAA")
+        val ops = List(deposit(start, 1000), buy(start, "F1", 2, 0, "USD"))
+        val bars = List(bar(ticker, start, 50), bar(usdRub, start, 100))
+        for {
+          service <- buildService(
+            ops,
+            List(brokerInstrument("F1", ticker, currency = "USD")),
+            bars = bars,
+            config = ValuationConfig(recomputeDays = Some(10))
+          )
+          replay <- service.dailySeries(accountId, start, start.plusDays(40))
+          rolling <- service.dailySeries(accountId, day.minusDays(10), day.plusDays(10))
+        } yield {
+          replay.points.find(_.date == day).map(_.value) must beSome(BigDecimal(1000))
+          rolling.points.find(_.date == day) must_== replay.points.find(_.date == day)
+        }
+      }
+
+      "ignores unknown and different origins even when their closes are newer" >> {
+        val date = LocalDate.of(2026, 10, 5)
+        val ticker = Ticker("AAA")
+        val current = SourceSetting.Tinkoff(Some(ClassCode("TQBR")))
+        val old = SourceSetting.Tinkoff(Some(ClassCode("TQTF")))
+        for {
+          ops <- AnalyticsFakes.accountOperationStorage(depositAndBuy(date, "F1", 2, 100))
+          directory <- MarketDataFakes.instrumentDirectory(List(brokerInstrument("F1", ticker)))
+          metadata <- MarketDataFakes.instrumentStorage(Map(ticker -> info(ticker, "USD", old)))
+          history <- MarketDataFakes.priceHistoryStorage(
+            List(bar(ticker, date, 90, Source.Tinkoff))
+          )
+          _ <- history.upsertBarsAtOrigin(
+            current,
+            List(bar(ticker, date.minusDays(30), 50, Source.Tinkoff))
+          )
+          _ <- history.upsertBarsAtOrigin(
+            old,
+            List(bar(ticker, date.minusDays(1), 80, Source.Tinkoff))
+          )
+          sources <- MarketDataFakes.marketDataSources(
+            tinkoff = Some(MarketDataFakes.boardViews),
+            settings = List(TickerSource(ticker, current))
+          )
+          service = PortfolioValuationServiceImpl.createWithPrecedingBar[IO](
+            ops,
+            directory,
+            metadata,
+            sources,
+            history,
+            ValuationConfig()
+          )
+          snapshot <- service.positionsAsOf(accountId, date)
+        } yield {
+          snapshot.positions.head.price must beSome(BigDecimal(50))
+          snapshot.positions.head.priceDate must beSome(date.minusDays(30))
+          snapshot.positions.head.currency must beSome(rub)
+          snapshot.positions.head.value must beSome(BigDecimal(100))
+        }
+      }
+
+      "carries an older close from the configured source across the series" >> {
+        val date = LocalDate.of(2026, 10, 5)
+        val ticker = Ticker("AAA")
+        val old = date.minusDays(30)
+        val bars = List(bar(ticker, old, 50, Source.Tinkoff), bar(ticker, date, 90))
+        for {
+          service <- buildService(
+            depositAndBuy(date, "F1", 2, 100),
+            List(brokerInstrument("F1", ticker)),
+            bars = bars,
+            settings = List(TickerSource(ticker, SourceSetting.Tinkoff(None)))
+          )
+          series <- service.dailySeries(accountId, date, date.plusDays(1))
+          snapshot <- service.positionsAsOf(accountId, date.plusDays(1))
+        } yield {
+          series.points.map(_.value) must_== Vector(BigDecimal(1000), BigDecimal(1000))
+          snapshot.positions.head.price must beSome(BigDecimal(50))
+          snapshot.positions.head.priceDate must beSome(old)
+        }
+      }
+
+      "leaves a holding unpriced until its first close" >> {
+        val date = LocalDate.of(2026, 10, 5)
+        val ticker = Ticker("AAA")
+        for {
+          service <- buildService(
+            depositAndBuy(date, "F1", 2, 100),
+            List(brokerInstrument("F1", ticker)),
+            bars = List(bar(ticker, date.plusDays(1), 50))
+          )
+          series <- service.dailySeries(accountId, date, date.plusDays(1))
+        } yield series.points.map(_.value) must_== Vector(BigDecimal(900), BigDecimal(1000))
+      }
 
       "tracks cash, positions, invested and cashFlow across a deposit, a buy, a withdrawal and a sell" >> {
         val d0 = LocalDate.of(2026, 1, 1)
@@ -1139,6 +1262,17 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
         val d0 = LocalDate.of(2026, 10, 5)
         val aaa = Ticker("AAA")
         val ops = depositAndBuy(d0, "F1", quantity = 10, cost = 500)
+
+        "is absent when the previous close is before the price window" >> {
+          val bars = List(bar(aaa, d0.minusDays(30), 50), bar(aaa, d0, 55))
+          for {
+            service <- buildService(ops, List(brokerInstrument("F1", aaa)), bars = bars)
+            snapshot <- service.positionsAsOf(accountId, d0)
+          } yield {
+            snapshot.positions.head.dayReturn must beNone
+            snapshot.dayChange must_== BigDecimal(0)
+          }
+        }
 
         "is the last close over the close of the bar before it, minus 1" >> {
           // d0 is a Monday, so the bar before it is the one of the Friday, three days earlier.

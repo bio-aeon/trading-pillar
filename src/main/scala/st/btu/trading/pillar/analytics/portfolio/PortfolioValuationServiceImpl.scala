@@ -1,6 +1,6 @@
 package st.btu.trading.pillar.analytics.portfolio
 
-import cats.Monad
+import cats.{Monad, MonadThrow}
 import cats.syntax.flatMap.*
 import cats.syntax.functor.*
 import cats.syntax.traverse.*
@@ -56,6 +56,10 @@ final class PortfolioValuationServiceImpl[F[_]] private (
   instruments: InstrumentStorage[F],
   sources: MarketDataSources[F],
   priceHistory: PriceHistoryStorage[F],
+  resolveOrigin: (Ticker, Source) => F[Option[SourceSetting]],
+  metadataMatches: (Source, Option[SourceSetting], InstrumentInfo) => Boolean,
+  tickerBars: (Ticker, Source, Option[SourceSetting], LocalDate, LocalDate) => F[Vector[Bar]],
+  acceptsClose: (LocalDate, LocalDate) => Boolean,
   config: ValuationConfig
 )(implicit F: Monad[F])
     extends PortfolioValuationService[F] {
@@ -70,9 +74,11 @@ final class PortfolioValuationServiceImpl[F[_]] private (
         ops <- loadExecutedOperations(accountId, from, to)
         keys = positionInstruments(ops)
         held <- resolveInstruments(keys)
-        tickerBars <- loadTickerBars(held.values, from, to)
-        fxBars <- loadFxBars(neededCurrencies(ops, held), from, to)
-        ctx = PricingContext(held, tickerBars, fxBars, config.baseCurrency)
+        windowFor = priceWindowFor(from, to)
+        lookbackFrom = windowFor(from)
+        tickerBars <- loadTickerBars(held.values, lookbackFrom, to)
+        fxBars <- loadFxBars(neededCurrencies(ops, held), lookbackFrom, to)
+        ctx = PricingContext(held, tickerBars, fxBars, config.baseCurrency, windowFor)
         (points, unpriced) = buildSeries(from, to, ops, ctx)
       } yield ValuationSeries(accountId, config.baseCurrency, points, unpriced, keys -- held.keySet)
 
@@ -84,9 +90,10 @@ final class PortfolioValuationServiceImpl[F[_]] private (
     for {
       ops <- loadExecutedOperations(accountId, date, date)
       held <- resolveInstruments(positionInstruments(ops))
-      tickerBars <- loadTickerBars(held.values, date, date)
-      fxBars <- loadFxBars(neededCurrencies(ops, held), date, date)
-      ctx = PricingContext(held, tickerBars, fxBars, config.baseCurrency)
+      lookbackFrom = date.minusDays(config.priceLookback.toLong)
+      tickerBars <- loadTickerBars(held.values, lookbackFrom, date)
+      fxBars <- loadFxBars(neededCurrencies(ops, held), lookbackFrom, date)
+      ctx = PricingContext(held, tickerBars, fxBars, config.baseCurrency, _ => lookbackFrom)
       state = applyOps(CashState.empty, ops.map(_._2))
       (cashBase, _) = convertBucket(state.cashByCurrency, date, ctx)
       priced = state.positions.iterator
@@ -125,6 +132,14 @@ final class PortfolioValuationServiceImpl[F[_]] private (
       )
   }
 
+  private def priceWindowFor(from: LocalDate, to: LocalDate): LocalDate => LocalDate = {
+    val rollingStart = config.recomputeDays.map(days => to.minusDays(days.toLong))
+    date =>
+      rollingStart
+        .fold(from)(start => if (date.isBefore(start)) date else start)
+        .minusDays(config.priceLookback.toLong)
+  }
+
   // The instruments an executed operation changed the position of at some point; every other
   // operation carries a zero quantity.
   private def positionInstruments(ops: Vector[(LocalDate, AccountOperation)]): Set[InstrumentKey] =
@@ -142,7 +157,11 @@ final class PortfolioValuationServiceImpl[F[_]] private (
         for {
           stored <- instruments.find(broker.ticker)
           source <- MarketDataSources.sourceOf(sources, broker.ticker)
-        } yield Some(HeldInstrument.of(broker, source, stored))
+          origin <- resolveOrigin(broker.ticker, source)
+        } yield Some(
+          HeldInstrument
+            .of(broker, source, origin, stored.filter(metadataMatches(source, origin, _)))
+        )
     }
 
   private def neededCurrencies(
@@ -157,26 +176,23 @@ final class PortfolioValuationServiceImpl[F[_]] private (
   // One load per ticker, although a ticker held on two boards has two instrument keys.
   private def loadTickerBars(
     held: Iterable[HeldInstrument],
-    from: LocalDate,
+    lookbackFrom: LocalDate,
     to: LocalDate
-  ): F[Map[Ticker, Vector[Bar]]] = {
-    val lookbackFrom = from.minusDays(config.priceLookback.toLong)
+  ): F[Map[Ticker, Vector[Bar]]] =
     held
-      .map(h => h.ticker -> h.source)
+      .map(h => h.ticker -> (h.source, h.origin))
       .toMap
       .toVector
-      .traverse { case (ticker, source) =>
-        ConfiguredBars.loadFrom(priceHistory, source, ticker, lookbackFrom, to).map(ticker -> _)
+      .traverse { case (ticker, (source, origin)) =>
+        tickerBars(ticker, source, origin, lookbackFrom, to).map(ticker -> _)
       }
       .map(_.toMap)
-  }
 
   private def loadFxBars(
     currencies: Set[Currency],
-    from: LocalDate,
+    lookbackFrom: LocalDate,
     to: LocalDate
-  ): F[Map[Currency, Vector[Bar]]] = {
-    val lookbackFrom = from.minusDays(config.priceLookback.toLong)
+  ): F[Map[Currency, Vector[Bar]]] =
     currencies.toVector
       .traverse { ccy =>
         FxRates
@@ -192,7 +208,6 @@ final class PortfolioValuationServiceImpl[F[_]] private (
           .map(ccy -> _)
       }
       .map(_.toMap)
-  }
 
   // Single pass over [from, to]: operations dated before `from` are folded into the initial
   // running state (so positions/cash/invested are complete at `from`); operations within the
@@ -322,7 +337,11 @@ final class PortfolioValuationServiceImpl[F[_]] private (
           None
         )
       case Some(held) =>
-        val closes = ctx.tickerBars.get(held.ticker).flatMap(latestCloses(_, date))
+        val closes =
+          ctx.tickerBars.get(held.ticker).flatMap { bars =>
+            val from = ctx.lookbackFrom(date)
+            latestCloses(bars, date, from).filter(c => acceptsClose(c.date, from))
+          }
         def inBase(amount: BigDecimal): Option[BigDecimal] =
           toBase(amount, held.currency, date, ctx)
         val figures =
@@ -342,7 +361,8 @@ final class PortfolioValuationServiceImpl[F[_]] private (
             figures.value,
             None,
             closes.flatMap(_.dayReturn),
-            figures.future
+            figures.future,
+            closes.map(_.date)
           ),
           figures.dayChange
         )
@@ -401,7 +421,11 @@ final class PortfolioValuationServiceImpl[F[_]] private (
     date: LocalDate,
     ctx: PricingContext
   ): Option[BigDecimal] =
-    ctx.fxBars.get(currency).flatMap(FxRates.closeOnOrBefore(_, date))
+    ctx.fxBars
+      .get(currency)
+      .flatMap(FxRates.barOnOrBefore(_, date))
+      .filterNot(_.date.isBefore(ctx.lookbackFrom(date)))
+      .map(_.close)
 
   // Money paid into the account from outside, or taken out of it: what `invested` sums.
   private def isExternalFlow(op: AccountOperation): Boolean =
@@ -436,6 +460,7 @@ object PortfolioValuationServiceImpl {
   private final class HeldInstrument private (
     broker: BrokerInstrument,
     val source: Source,
+    val origin: Option[SourceSetting],
     info: Option[InstrumentInfo]
   ) {
     def ticker: Ticker = broker.ticker
@@ -456,16 +481,18 @@ object PortfolioValuationServiceImpl {
     def of(
       broker: BrokerInstrument,
       source: Source,
+      origin: Option[SourceSetting],
       stored: Option[InstrumentInfo]
     ): HeldInstrument =
-      new HeldInstrument(broker, source, stored.filter(_.origin.source == source))
+      new HeldInstrument(broker, source, origin, stored)
   }
 
   private final case class PricingContext(
     held: Map[InstrumentKey, HeldInstrument],
     tickerBars: Map[Ticker, Vector[Bar]],
     fxBars: Map[Currency, Vector[Bar]],
-    baseCurrency: Currency
+    baseCurrency: Currency,
+    lookbackFrom: LocalDate => LocalDate
   )
 
   // What a position's closes make of its value, its day change and, for a future, its exposure.
@@ -481,15 +508,30 @@ object PortfolioValuationServiceImpl {
 
   // The last close on or before a date and, when there is one and it is positive, the close of the
   // bar before it: a return from a zero close is undefined.
-  private final case class LatestCloses(last: BigDecimal, previous: Option[BigDecimal]) {
+  private final case class LatestCloses(
+    last: BigDecimal,
+    date: LocalDate,
+    previous: Option[BigDecimal]
+  ) {
     def dayReturn: Option[BigDecimal] = previous.map(divide(last, _) - 1)
     def priceChange: Option[BigDecimal] = previous.map(last - _)
   }
 
   // `bars` must be chronological, as ConfiguredBars returns them.
-  private def latestCloses(bars: Vector[Bar], date: LocalDate): Option[LatestCloses] =
-    bars.reverseIterator.filterNot(_.date.isAfter(date)).take(2).map(_.close).toList match {
-      case last :: rest => Some(LatestCloses(last, rest.headOption.filter(_ > 0)))
+  private def latestCloses(
+    bars: Vector[Bar],
+    date: LocalDate,
+    lookbackFrom: LocalDate
+  ): Option[LatestCloses] =
+    bars.reverseIterator.filterNot(_.date.isAfter(date)).take(2).toList match {
+      case last :: rest =>
+        Some(
+          LatestCloses(
+            last.close,
+            last.date,
+            rest.headOption.filter(b => !b.date.isBefore(lookbackFrom) && b.close > 0).map(_.close)
+          )
+        )
       case Nil => None
     }
 
@@ -511,6 +553,44 @@ object PortfolioValuationServiceImpl {
       instruments,
       sources,
       priceHistory,
+      (_, _) => Monad[F].pure(None),
+      (source, _, info) => info.origin.source == source,
+      (ticker, source, _, from, to) =>
+        ConfiguredBars.loadFrom(priceHistory, source, ticker, from, to),
+      (date, from) => !date.isBefore(from),
+      config
+    )
+
+  /** Creates a valuation service that also uses the last retained close before the price window. */
+  def createWithPrecedingBar[F[_]: MonadThrow](
+    operations: AccountOperationStorage[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig
+  ): PortfolioValuationService[F] =
+    new PortfolioValuationServiceImpl[F](
+      operations,
+      directory,
+      instruments,
+      sources,
+      priceHistory,
+      (ticker, source) =>
+        if (!sources.serves(source)) MonadThrow[F].pure(None)
+        else
+          MonadThrow[F].handleErrorWith(sources.forTicker(ticker).map(s => Some(s.origin))) {
+            case MarketDataError.SourceNotConfigured(_) => MonadThrow[F].pure(None)
+            case error => MonadThrow[F].raiseError(error)
+          },
+      (_, origin, info) => origin.contains(info.origin),
+      (ticker, _, origin, from, to) =>
+        origin match {
+          case Some(value) =>
+            priceHistory.barsWithPrecedingBarAtOrigin(ticker, value, from, to).map(_.toVector)
+          case None => MonadThrow[F].pure(Vector.empty)
+        },
+      (_, _) => true,
       config
     )
 }

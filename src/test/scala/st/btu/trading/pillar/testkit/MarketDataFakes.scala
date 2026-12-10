@@ -224,51 +224,78 @@ object MarketDataFakes {
 
   // --- PriceHistoryStorage ---
 
-  trait FakePriceHistoryStorage extends PriceHistoryStorage.WithPrecedingBar[IO] {
+  trait FakePriceHistoryStorage extends PriceHistoryStorage.WithOrigin[IO] {
     def allBars: IO[List[Bar]]
   }
 
   def priceHistoryStorage(initial: List[Bar] = List.empty): IO[FakePriceHistoryStorage] =
-    Ref
-      .of[IO, Map[(Ticker, Source), List[Bar]]](initial.groupBy(b => (b.ticker, b.source)))
-      .map { ref =>
-        new FakePriceHistoryStorage {
-          def lastBarDate(ticker: Ticker, source: Source): IO[Option[LocalDate]] =
-            ref.get.map(_.getOrElse((ticker, source), Nil).map(_.date).maxOption)
+    (
+      Ref.of[IO, Map[(Ticker, Source), List[Bar]]](initial.groupBy(b => (b.ticker, b.source))),
+      Ref.of[IO, Map[(Ticker, Source, LocalDate), SourceSetting]](Map.empty)
+    ).mapN { (ref, origins) =>
+      new FakePriceHistoryStorage {
+        def lastBarDateAtOrigin(ticker: Ticker, origin: SourceSetting): IO[Option[LocalDate]] =
+          barsWithPrecedingBarAtOrigin(ticker, origin, LocalDate.MAX, LocalDate.MAX)
+            .map(_.lastOption.map(_.date))
 
-          def bars(ticker: Ticker, source: Source, from: LocalDate, to: LocalDate): IO[List[Bar]] =
-            ref.get.map(
-              _.getOrElse((ticker, source), Nil)
-                .filter(b => !b.date.isBefore(from) && !b.date.isAfter(to))
-                .sortBy(_.date.toEpochDay)
-            )
+        def barsWithPrecedingBarAtOrigin(
+          ticker: Ticker,
+          origin: SourceSetting,
+          from: LocalDate,
+          to: LocalDate
+        ): IO[List[Bar]] =
+          (ref.get, origins.get).mapN { (all, recorded) =>
+            val selected = all
+              .getOrElse((ticker, origin.source), Nil)
+              .filter(b => recorded.get((ticker, origin.source, b.date)).contains(origin))
+              .sortBy(_.date.toEpochDay)
+            selected.filter(_.date.isBefore(from)).lastOption.toList ++
+              selected.filter(b => !b.date.isBefore(from) && !b.date.isAfter(to))
+          }
 
-          def barsWithPrecedingBar(ticker: Ticker, source: Source, from: LocalDate, to: LocalDate)
-            : IO[List[Bar]] =
-            ref.get.map { all =>
-              val selected = all.getOrElse((ticker, source), Nil).sortBy(_.date.toEpochDay)
-              selected.filter(_.date.isBefore(from)).lastOption.toList ++
-                selected.filter(b => !b.date.isBefore(from) && !b.date.isAfter(to))
-            }
+        def upsertBarsAtOrigin(origin: SourceSetting, bars: List[Bar]): IO[Int] =
+          upsertBars(bars) <* origins.update(m =>
+            bars.foldLeft(m)((acc, b) => acc.updated((b.ticker, b.source, b.date), origin))
+          )
 
-          def latestBars(ticker: Ticker, source: Source, limit: Int): IO[List[Bar]] =
-            ref.get.map(
-              _.getOrElse((ticker, source), Nil).sortBy(_.date.toEpochDay).takeRight(limit)
-            )
+        def lastBarDate(ticker: Ticker, source: Source): IO[Option[LocalDate]] =
+          ref.get.map(_.getOrElse((ticker, source), Nil).map(_.date).maxOption)
 
-          def upsertBars(newBars: List[Bar]): IO[Int] =
-            ref
-              .update { m =>
-                newBars.groupBy(b => (b.ticker, b.source)).foldLeft(m) { case (acc, (key, bs)) =>
-                  val merged = (acc.getOrElse(key, Nil) ++ bs).map(b => b.date -> b).toMap
-                  acc.updated(key, merged.values.toList.sortBy(_.date.toEpochDay))
-                }
+        def bars(ticker: Ticker, source: Source, from: LocalDate, to: LocalDate): IO[List[Bar]] =
+          ref.get.map(
+            _.getOrElse((ticker, source), Nil)
+              .filter(b => !b.date.isBefore(from) && !b.date.isAfter(to))
+              .sortBy(_.date.toEpochDay)
+          )
+
+        def barsWithPrecedingBar(
+          ticker: Ticker,
+          source: Source,
+          from: LocalDate,
+          to: LocalDate
+        ): IO[List[Bar]] =
+          ref.get.map { all =>
+            val selected = all.getOrElse((ticker, source), Nil).sortBy(_.date.toEpochDay)
+            selected.filter(_.date.isBefore(from)).lastOption.toList ++
+              selected.filter(b => !b.date.isBefore(from) && !b.date.isAfter(to))
+          }
+
+        def latestBars(ticker: Ticker, source: Source, limit: Int): IO[List[Bar]] =
+          ref.get.map(_.getOrElse((ticker, source), Nil).sortBy(_.date.toEpochDay).takeRight(limit))
+
+        def upsertBars(newBars: List[Bar]): IO[Int] =
+          origins.update(m => m -- newBars.map(b => (b.ticker, b.source, b.date))) >> ref
+            .update { m =>
+              newBars.groupBy(b => (b.ticker, b.source)).foldLeft(m) { case (acc, (key, bs)) =>
+                val merged = (acc.getOrElse(key, Nil) ++ bs).map(b => b.date -> b).toMap
+                acc.updated(key, merged.values.toList.sortBy(_.date.toEpochDay))
               }
-              .as(newBars.size)
+            }
+            .as(newBars.size)
 
-          def allBars: IO[List[Bar]] = ref.get.map(_.values.toList.flatten)
-        }
+        def allBars: IO[List[Bar]] = ref.get.map(_.values.toList.flatten)
       }
+    }
 
   // --- InstrumentStorage ---
 

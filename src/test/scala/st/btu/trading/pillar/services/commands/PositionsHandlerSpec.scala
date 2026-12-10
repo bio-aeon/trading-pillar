@@ -71,6 +71,13 @@ class PositionsHandlerSpec extends Specification with CatsEffect {
   "PositionsHandler" >> {
     "handle" >> {
 
+      "shows the close date beside a holding's price" >> {
+        val holding =
+          position("F1", Some("AAA"), 2, Some(BigDecimal(50)), Some(BigDecimal(100)), None)
+            .copy(priceDate = Some(LocalDate.of(2026, 1, 5)))
+        replyFor(holding).map(_ must contain("@ 50.00 (2026-01-05)"))
+      }
+
       "lists positions sorted by value descending, then cash and total" >> {
         val snapshot = PositionSnapshot(
           today,

@@ -300,6 +300,12 @@ It returns the inclusive range and the latest available bar strictly before `fro
 Every bar comes from the requested ticker and source. Tax reporting uses the preceding close
 when a disposal date at the range boundary falls between trading days.
 
+`PriceHistoryStorage.WithOrigin` extends this port with origin-specific latest-date and range reads
+and an origin-specific upsert. An origin is the adapter's `SourceSetting`, including its resolved
+Tinkoff board or Yahoo symbol. The range includes the latest earlier bar and the inclusive window,
+excluding bars recorded under another or unknown origin. An origin-aware sync records the adapter's
+origin with every fetched bar and resumes only from bars at that origin.
+
 ## `InstrumentStorage[F[_]]`
 
 ```scala
@@ -575,7 +581,8 @@ A relational implementation could use two tables, and save in one transaction:
 - `portfolio_snapshot_positions` with `snapshot_id` (the snapshot's `id`), `instrument_broker` (the
   `value` of the position's `Broker`) and `instrument_id`, which together are the position's
   `InstrumentKey`, `ticker`, `name`, `instrument_type`, `currency`, `exchange`, `source` (`yahoo` |
-  `tinkoff` | `binance`, the `Source` values), `quantity`, `price`, `value`, `weight`, `day_return`
+  `tinkoff` | `binance`, the `Source` values), `quantity`, `price`, `price_date`, `value`, `weight`,
+  `day_return`
   and a unique key on `(snapshot_id, instrument_broker, instrument_id)`, and for a futures contract
   a nullable `point_value` and `exposure` (the amount of `FutureExposure.Known`, in the snapshot's
   currency, with the scale of `value`). `Known` stores both, `Unpriced` the point value alone and
@@ -586,7 +593,9 @@ A relational implementation could use two tables, and save in one transaction:
   no ticker, name, type, currency, exchange or source, and a position with no close or exchange
   rate has no price, value, weight or day return. `quantity` is a decimal wide enough for coins,
   since a position can be a fraction of a unit, and `price` is a fixed-point decimal with 18
-  decimal places, since a coin can be priced far below a cent.
+  decimal places, since a coin can be priced far below a cent. `price_date` is the nullable
+  exchange-local date of the stored close, carried beside `price` even when it predates the
+  snapshot by several days.
 
 Saving replaces the day's `portfolio_snapshots` row and its positions in one transaction, so a
 reader never sees a snapshot with the positions of another run.

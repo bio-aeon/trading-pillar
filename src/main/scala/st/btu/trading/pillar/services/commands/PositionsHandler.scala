@@ -55,7 +55,7 @@ final class PositionsHandler[F[_]: Monad: Clock](
       s"${Replies.plain(p.quantity)} ${if (p.quantity.abs == 1) "contract" else "contracts"}"
     future match {
       case FutureExposure.Known(_, amount) =>
-        val price = p.price.fold("?")(Replies.plain)
+        val price = p.price.fold("?")(Replies.plain) + p.priceDate.fold("")(d => s" ($d)")
         s"${label(p)} $contracts @ $price, exposure ${Replies.scaled(amount)}"
       case FutureExposure.Unpriced(_) => s"${label(p)} $contracts (exposure unknown)"
       case FutureExposure.TermsUnknown => s"${label(p)} $contracts (terms unknown)"
@@ -65,7 +65,7 @@ final class PositionsHandler[F[_]: Monad: Clock](
   private def formatHolding(p: PositionValue): String =
     p.value match {
       case Some(value) =>
-        val price = p.price.fold("?")(Replies.price)
+        val price = p.price.fold("?")(Replies.price) + p.priceDate.fold("")(d => s" ($d)")
         val weight = p.weight.fold("?")(w => Replies.pct(w))
         s"${label(p)} ${Replies.plain(p.quantity)} @ $price = ${Replies.scaled(value)} ($weight)"
       case None =>

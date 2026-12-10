@@ -17,6 +17,7 @@ import java.time.{LocalDate, ZonedDateTime}
 final class PriceHistorySyncServiceImpl[F[_]: Logging] private (
   sources: MarketDataSources[F],
   priceHistory: PriceHistoryStorage[F],
+  originHistory: Option[PriceHistoryStorage.WithOrigin[F]],
   instruments: InstrumentStorage[F],
   dividends: DividendStorage[F],
   config: PriceHistorySyncConfig
@@ -42,9 +43,12 @@ final class PriceHistorySyncServiceImpl[F[_]: Logging] private (
   ): F[SyncReport] =
     for {
       stored_? <- storedMetadata(item.ticker)
-      lastBarDate_? <-
-        if (stored_?.exists(originChanged(_, source))) F.pure(Option.empty[LocalDate])
-        else priceHistory.lastBarDate(item.ticker, source.origin.source)
+      lastBarDate_? <- originHistory match {
+        case Some(history) => history.lastBarDateAtOrigin(item.ticker, source.origin)
+        case None =>
+          if (stored_?.exists(originChanged(_, source))) F.pure(Option.empty[LocalDate])
+          else priceHistory.lastBarDate(item.ticker, source.origin.source)
+      }
       since = lastBarDate_?
         .map(_.minusDays(config.overlapDays.toLong))
         .getOrElse(today.minusYears(config.backfillYears.toLong))
@@ -63,7 +67,10 @@ final class PriceHistorySyncServiceImpl[F[_]: Logging] private (
   ): F[SyncReport] =
     for {
       bars <- source.dailyBars(ticker, since, until)
-      upserted <- priceHistory.upsertBars(bars)
+      upserted <- originHistory match {
+        case Some(history) => history.upsertBarsAtOrigin(source.origin, bars)
+        case None => priceHistory.upsertBars(bars)
+      }
       dividendCount <- syncDividends(source, ticker, since, until)
     } yield SyncReport(
       ticker,
@@ -144,6 +151,34 @@ object PriceHistorySyncServiceImpl {
     logs
       .forService[PriceHistorySyncService[F]]
       .map(implicit log =>
-        new PriceHistorySyncServiceImpl[F](sources, priceHistory, instruments, dividends, config)
+        new PriceHistorySyncServiceImpl[F](
+          sources,
+          priceHistory,
+          None,
+          instruments,
+          dividends,
+          config
+        )
+      )
+
+  /** Wires a price sync that records and resumes from each adapter's exact origin. */
+  def createWithOrigins[I[_]: Functor, F[_]: MonadThrow: Clock](
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    instruments: InstrumentStorage[F],
+    dividends: DividendStorage[F],
+    config: PriceHistorySyncConfig
+  )(implicit logs: Logs[I, F]): I[PriceHistorySyncService[F]] =
+    logs
+      .forService[PriceHistorySyncService[F]]
+      .map(implicit log =>
+        new PriceHistorySyncServiceImpl[F](
+          sources,
+          priceHistory,
+          Some(priceHistory),
+          instruments,
+          dividends,
+          config
+        )
       )
 }

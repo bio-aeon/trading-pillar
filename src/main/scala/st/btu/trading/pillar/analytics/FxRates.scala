@@ -36,7 +36,10 @@ object FxRates {
     * (ascending), as [[loadBars]] returns them.
     */
   def closeOnOrBefore(bars: Vector[Bar], date: LocalDate): Option[BigDecimal] =
-    bars.reverseIterator.find(!_.date.isAfter(date)).map(_.close)
+    barOnOrBefore(bars, date).map(_.close)
+
+  private[pillar] def barOnOrBefore(bars: Vector[Bar], date: LocalDate): Option[Bar] =
+    bars.reverseIterator.find(!_.date.isAfter(date))
 
   /** `currency`'s rate bars over `[from, to]`, chronologically sorted, read from the source its
     * rate ticker is configured to use.

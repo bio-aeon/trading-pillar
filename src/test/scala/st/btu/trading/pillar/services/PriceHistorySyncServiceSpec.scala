@@ -160,6 +160,37 @@ class PriceHistorySyncServiceSpec extends Specification with CatsEffect {
   "PriceHistorySyncServiceImpl" >> {
     "syncSymbol" >> {
 
+      "resumes from the latest bar of the adapter's origin and records fetched bars there" >> {
+        val current = SourceSetting.Yahoo(Some(aaplL))
+        val other = SourceSetting.Yahoo(Some(aaplMx))
+        for {
+          source <- MarketDataFakes.marketDataSource(
+            setting = current,
+            bars = Map(ticker -> IO.pure(List(bar(today))))
+          )
+          history <- MarketDataFakes.priceHistoryStorage(List(bar(today.minusDays(1))))
+          _ <- history.upsertBarsAtOrigin(current, List(bar(lastStoredBar)))
+          _ <- history.upsertBarsAtOrigin(other, List(bar(today.minusDays(2))))
+          instruments <- MarketDataFakes.instrumentStorage()
+          dividends <- MarketDataFakes.dividendStorage()
+          sources <- MarketDataFakes.marketDataSources(yahoo =
+            Some(MarketDataFakes.yahooSymbolsOver(source))
+          )
+          service <- PriceHistorySyncServiceImpl.createWithOrigins[IO, IO](
+            sources,
+            history,
+            instruments,
+            dividends,
+            config
+          )
+          report <- service.syncSymbol(item, today)
+          saved <- history.lastBarDateAtOrigin(ticker, current)
+        } yield {
+          report.since must_== incrementalStart
+          saved must beSome(today)
+        }
+      }
+
       "backfills from today - backfillYears when the symbol has no history" >> {
         for {
           source <- MarketDataFakes.marketDataSource(bars =

@@ -669,7 +669,7 @@ Usage: `/positions - current positions by value`
 /positions
 ```
 ```
-SBER 100 @ 285.50 = 28550.00 (62.18%)
+SBER 100 @ 285.50 (2026-12-08) = 28550.00 (62.18%)
 GAZP 50 (unpriced)
 Cash: 17366.00
 Total: 45916.00
@@ -682,13 +682,14 @@ come first, largest `value` first; unpriced ones (no known close, no FX rate, or
 `InstrumentDirectory` does not know) follow, marked `(unpriced)`, ordered by ticker (or by the
 broker's instrument id when there's no ticker). A quantity is a decimal and prints as plain digits,
 without trailing zeros or an exponent: half a unit reads `0.5`. `price` is the instrument's own last
-known close in its own currency, unconverted; `value` and the trailing `Cash`/`Total` lines are all
+known close in its own currency, followed by its date. The position value and the trailing
+`Cash` and `Total` lines are all
 in the account's base currency. A futures contract has a value of zero, since its gain or loss
 reaches the cash as variation margin, so it sorts among the priced positions by that zero, and is
 listed with its contracts and its exposure in place of a value (see [`analytics.md`](analytics.md#futures)):
 
 ```
-SFH7 2 contracts @ 95000, exposure 190000.00
+SFH7 2 contracts @ 95000 (2026-12-08), exposure 190000.00
 SFH7 2 contracts (exposure unknown)
 SFH7 2 contracts (terms unknown)
 ```

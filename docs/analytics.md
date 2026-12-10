@@ -148,7 +148,7 @@ final case class ValuationPoint(date: LocalDate, value: BigDecimal, invested: Bi
 final case class ValuationSeries(accountId: AccountId, currency: Currency, points: Vector[ValuationPoint],
                                  unpricedInstruments: Set[String], unmappedInstruments: Set[InstrumentKey])
 final case class ValuationConfig(baseCurrency: Currency = Currency("RUB"), fxTickers: Map[Currency, Ticker] = Map.empty,
-                                 priceLookback: Int = 10)
+                                 priceLookback: Int = 10, recomputeDays: Option[Int] = None)
 
 trait PortfolioValuationService[F[_]] {
   def dailySeries(accountId: AccountId, from: LocalDate, to: LocalDate): F[ValuationSeries]
@@ -203,8 +203,15 @@ a day with neither) - this is exactly the `(invested, cashFlow)` pair persisted 
    is a return too (see ["Futures"](#futures)).
 6. **Value**: `cash + Σ quantity × last known close on or before the date`. Bars for every ticker
    with a nonzero position are fetched once per `dailySeries` call, over
-   `[from - priceLookback, to]` - `priceLookback` (default 10 days) is how far before `from` a
-   carried-forward close may come from. A ticker's bars come **only from the source the ticker is
+   `[from - priceLookback, to]`. The `createWithPrecedingBar` factory also reads the last retained
+   bar before that window, so a holding can use an older close. It reads only bars recorded at the
+   adapter's exact origin, including its resolved board or Yahoo symbol; unknown and different
+   origins are excluded. The `create` factory reads the configured window by source.
+   With `recomputeDays = Some(days)`, each date in an extended replay uses the same price window as
+   its rolling recomputation: its window starts at the earlier of that date and `to - days`, less
+   `priceLookback`. FX and bounded security prices use that boundary; verified retained security
+   closes may be older. With `None`, the request's first date sets the window for every date.
+   A ticker's bars come **only from the source the ticker is
    configured to use** (`MarketDataSources.settingFor(ticker).source`): bars another source stored
    for the same ticker are never mixed in or used as a fallback, so a ticker with no bars on its
    own source is unpriced rather than priced from the other one. A futures contract is the
@@ -400,6 +407,11 @@ trait PortfolioValuationStorage[F[_]] {
 error isolation (one account's failure never stops the others) and a `process-crashed:analytics`
 `SystemAlerts` alert if the batch loop itself fails (e.g. `AccountStorage.allAccounts` raises).
 
+When a consumer changes its valuation rule, `AnalyticsStartup.RebuildHistory` extends the first
+successful recompute for each account back to its earliest stored valuation in `Period.All`.
+The recompute replaces the old valuations before calculating performance and saving the snapshot.
+Later runs use the configured trailing window. A failed rebuild is retried on the next run.
+
 `/performance (1m|3m|6m|1y|all, default 1y)` and `/portfolio` read the *stored* series - see
 [`telegram-commands.md`](telegram-commands.md#performance). `/performance` turns it into figures
 with `PortfolioMetrics.of`, described next.
@@ -474,7 +486,7 @@ final case class PositionValue(instrument: InstrumentKey, ticker: Option[Ticker]
                                instrumentType: Option[String], currency: Option[Currency], exchange: Option[String],
                                source: Option[Source], quantity: BigDecimal, price: Option[BigDecimal],
                                value: Option[BigDecimal], weight: Option[BigDecimal], dayReturn: Option[BigDecimal],
-                               future: Option[FutureExposure])
+                               future: Option[FutureExposure], priceDate: Option[LocalDate] = None)
 enum FutureExposure { case TermsUnknown; case Unpriced(pointValue: BigDecimal); case Known(pointValue: BigDecimal, amount: BigDecimal) }
 final case class PositionSnapshot(date: LocalDate, currency: Currency, positions: Vector[PositionValue],
                                   cash: BigDecimal, total: BigDecimal, dayChange: BigDecimal, unpriced: Int)
@@ -518,7 +530,8 @@ Rules, sharing a `valueOnePosition` per-instrument helper that `valuePositions` 
 6. **Day return and day change**: `dayReturn` is the last close over the close of the bar before it,
    minus 1, as a fraction (`0.02` is +2%), in the position's own `currency`, so no exchange rate
    enters it. Both closes are on or before `date` and come from the bars already loaded for
-   `price`, `priceLookback` days back: a position with fewer than two closes in that span has no
+   `price`, `priceLookback` days back. The comparison uses closes within that window. A position
+   with fewer than two closes in that span has no
    `dayReturn`, nor has one whose earlier close is not positive, or an unmapped instrument.
    `PositionSnapshot.dayChange` is the sum, over every position that has both a `value` and a
    `dayReturn`, of `quantity * (last close - previous close)`, converted to the base currency at

@@ -65,7 +65,8 @@ class AnalyticsProcessImplSpec extends Specification with CatsEffect {
     snapshots: PortfolioSnapshotStorage[IO],
     targets: AllocationTargetStorage[IO],
     dispatcher: AlertDispatcher[IO],
-    systemAlerts: SystemAlerts[IO] = SystemAlerts.noop[IO]
+    systemAlerts: SystemAlerts[IO] = SystemAlerts.noop[IO],
+    config: AnalyticsConfig = fastConfig
   ): IO[AnalyticsProcessImpl[IO]] =
     MarketDataFakes.withLocal(ProcessContext("init", accountId1)).flatMap { wl =>
       implicit val withLocal: WithLocal[IO, ProcessContext] = wl
@@ -80,7 +81,7 @@ class AnalyticsProcessImplSpec extends Specification with CatsEffect {
         targets,
         dispatcher,
         systemAlerts,
-        fastConfig,
+        config,
         channels = List("test")
       )
     }
@@ -117,6 +118,57 @@ class AnalyticsProcessImplSpec extends Specification with CatsEffect {
         } yield {
           calls must contain(accountId1, accountId2)
           stored.keySet must_== Set(accountId1, accountId2)
+        }
+      }
+
+      "rebuilds earlier valuations before publishing performance after a pricing change" >> {
+        val rebuild = fastConfig.copy(startup = AnalyticsStartup.RebuildHistory)
+        val valuationService = new PortfolioValuationService[IO] {
+          def dailySeries(
+            accountId: AccountId,
+            from: LocalDate,
+            to: LocalDate
+          ): IO[ValuationSeries] = {
+            val dates = Iterator.iterate(from)(_.plusDays(1)).takeWhile(!_.isAfter(to))
+            IO.pure(
+              ValuationSeries(
+                accountId,
+                rub,
+                dates.map(point(_, 1100)).toVector,
+                Set.empty,
+                Set.empty
+              )
+            )
+          }
+
+          def positionsAsOf(accountId: AccountId, date: LocalDate): IO[PositionSnapshot] =
+            IO.pure(PositionSnapshot(date, rub, Vector.empty, 1100, 1100, 0, 0))
+        }
+
+        for {
+          today <- UtcClock.todayUtc[IO]
+          first = today.minusDays(40)
+          accounts <- AnalyticsFakes.accountStorage(List(account(accountId1, "one")))
+          valuations <- AnalyticsFakes.portfolioValuationStorage()
+          _ <- valuations.upsert(accountId1, rub, Vector(point(first, 1000)))
+          snapshots <- AnalyticsFakes.portfolioSnapshotStorage()
+          targets <- AnalyticsFakes.allocationTargetStorage()
+          dispatcher <- AlertFakes.alertDispatcher()
+          process <- buildProcess(
+            accounts,
+            valuationService,
+            valuations,
+            snapshots,
+            targets,
+            dispatcher,
+            config = rebuild
+          )
+          _ <- process.run.take(1).compile.drain
+          saved <- snapshots.all
+        } yield {
+          val all = saved.values.head.metrics(Period.All)
+          all.firstDate must_== first
+          all.timeWeightedReturn must_== BigDecimal(0)
         }
       }
 

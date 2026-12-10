@@ -1,7 +1,7 @@
 package st.btu.trading.pillar.processes
 
 import cats.Functor
-import cats.effect.Temporal
+import cats.effect.{Ref, Temporal}
 import cats.syntax.flatMap.*
 import cats.syntax.functor.*
 import cats.syntax.traverse.*
@@ -41,38 +41,66 @@ final class AnalyticsProcessImpl[F[_]: Temporal: Logging: GenUUID](
 )(implicit WL: WithLocal[F, ProcessContext])
     extends AnalyticsProcess[F] {
 
-  def run: Stream[F, Unit] =
-    ProcessLoop.restarting("analytics", config.interval, systemAlerts)(runBatch)
+  def run: Stream[F, Unit] = config.startup match {
+    case AnalyticsStartup.TrailingWindow =>
+      poll((accountId, today) => recompute(accountId, trailingStart(today), today))
+    case AnalyticsStartup.RebuildHistory =>
+      Stream.eval(Ref.of[F, Set[AccountId]](Set.empty)).flatMap { rebuilt =>
+        poll { (accountId, today) =>
+          val trailingFrom = trailingStart(today)
+          for {
+            completed <- rebuilt.get.map(_(accountId))
+            from <-
+              if (completed) Temporal[F].pure(trailingFrom)
+              else rebuildStart(accountId, trailingFrom, today)
+            _ <- recompute(accountId, from, today)
+            _ <- rebuilt.update(_ + accountId)
+          } yield ()
+        }
+      }
+  }
 
-  private def runBatch: F[Unit] =
+  private def trailingStart(today: LocalDate): LocalDate =
+    today.minusDays(config.recomputeDays.toLong)
+
+  private def rebuildStart(
+    accountId: AccountId,
+    trailingFrom: LocalDate,
+    today: LocalDate
+  ): F[LocalDate] =
+    valuations.series(accountId, Period.All.from(today), today).map { points =>
+      points.headOption.map(_.date).filter(_.isBefore(trailingFrom)).getOrElse(trailingFrom)
+    }
+
+  private def poll(recomputeAccount: (AccountId, LocalDate) => F[Unit]): Stream[F, Unit] =
+    ProcessLoop.restarting("analytics", config.interval, systemAlerts)(runBatch(recomputeAccount))
+
+  private def runBatch(recomputeAccount: (AccountId, LocalDate) => F[Unit]): F[Unit] =
     for {
       accountList <- accounts.allAccounts
       today <- UtcClock.todayUtc[F]
-      _ <- processAccounts(accountList.map(_.id), today).compile.drain
+      _ <- Stream
+        .emits(accountList.map(_.id))
+        .flatMap { accountId =>
+          processAccount(accountId, recomputeAccount(accountId, today))
+        }
+        .compile
+        .drain
     } yield ()
 
-  private def processAccounts(ids: List[AccountId], today: LocalDate): Stream[F, Unit] =
-    Stream.emits(ids).flatMap(processAccount(_, today))
-
-  private def processAccount(accountId: AccountId, today: LocalDate): Stream[F, Unit] =
+  private def processAccount(accountId: AccountId, recomputeAccount: => F[Unit]): Stream[F, Unit] =
     Stream
       .eval(TraceIds.next[F])
       .flatMap { uuid =>
-        Stream.eval(
-          recompute(accountId, today).local(_.copy(traceId = uuid, accountId = accountId))
-        )
+        Stream.eval(recomputeAccount.local(_.copy(traceId = uuid, accountId = accountId)))
       }
       .handleErrorWith { e =>
         Stream.eval(errorCause"Analytics recompute failed for account ${accountId.value}" (e))
       }
 
-  private def recompute(accountId: AccountId, today: LocalDate): F[Unit] =
+  private def recompute(accountId: AccountId, from: LocalDate, today: LocalDate): F[Unit] =
     for {
-      series <- valuationService.dailySeries(
-        accountId,
-        today.minusDays(config.recomputeDays.toLong),
-        today
-      )
+      series <- valuationService.dailySeries(accountId, from, today)
       _ <- valuations.upsert(accountId, series.currency, series.points)
       holdings <- valuationService.positionsAsOf(accountId, today)
       points <- valuations.series(accountId, Period.All.from(today), today)

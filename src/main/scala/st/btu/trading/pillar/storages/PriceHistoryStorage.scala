@@ -1,6 +1,6 @@
 package st.btu.trading.pillar.storages
 
-import st.btu.trading.pillar.models.market.{Bar, Source, Ticker}
+import st.btu.trading.pillar.models.market.{Bar, Source, SourceSetting, Ticker}
 
 import java.time.LocalDate
 
@@ -25,6 +25,24 @@ trait PriceHistoryStorage[F[_]] {
 }
 
 object PriceHistoryStorage {
+
+  /** Reads and writes bars with the exact source, board or symbol that produced them. */
+  trait WithOrigin[F[_]] extends WithPrecedingBar[F] {
+
+    /** The latest bar date at this origin, excluding bars of unknown origin. */
+    def lastBarDateAtOrigin(ticker: Ticker, origin: SourceSetting): F[Option[LocalDate]]
+
+    /** The inclusive range and latest earlier bar at this origin, ordered by date. */
+    def barsWithPrecedingBarAtOrigin(
+      ticker: Ticker,
+      origin: SourceSetting,
+      from: LocalDate,
+      to: LocalDate
+    ): F[List[Bar]]
+
+    /** Stores bars with their exact origin, returning the number of rows written. */
+    def upsertBarsAtOrigin(origin: SourceSetting, bars: List[Bar]): F[Int]
+  }
 
   /** Reads a range together with its preceding retained bar. */
   trait WithPrecedingBar[F[_]] extends PriceHistoryStorage[F] {
