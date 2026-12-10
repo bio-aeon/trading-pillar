@@ -349,6 +349,11 @@ class TcsMarketDataSourceSpec extends Specification with CatsEffect {
 
     "dividends" >> {
 
+      val lastBuyDate = LocalDate.of(2024, 5, 10)
+      val etfType = "etf"
+      val since = LocalDate.of(2024, 1, 1)
+      val until = LocalDate.of(2024, 12, 31)
+
       def dividend(
         lastBuyDate: Option[LocalDate],
         units: Long = 1,
@@ -364,13 +369,11 @@ class TcsMarketDataSourceSpec extends Specification with CatsEffect {
         for {
           instruments <- TcsMarketDataFakes.instrumentsService(
             Map(ticker.value -> IO.pure(InstrumentResponse(instrument = Some(instrument())))),
-            dividends = Map(
-              figi -> IO.pure(GetDividendsResponse(Seq(dividend(Some(LocalDate.of(2024, 5, 10))))))
-            )
+            dividends = Map(figi -> IO.pure(GetDividendsResponse(Seq(dividend(Some(lastBuyDate))))))
           )
           marketData <- TcsMarketDataFakes.marketDataService()
           source <- buildSource(instruments, marketData)
-          events <- source.dividends(ticker, LocalDate.of(2024, 1, 1), LocalDate.of(2024, 12, 31))
+          events <- source.dividends(ticker, since, until)
         } yield {
           events must haveSize(1)
           events.head.exDate must_== LocalDate.of(2024, 5, 11)
@@ -378,6 +381,72 @@ class TcsMarketDataSourceSpec extends Specification with CatsEffect {
           events.head.currency must beSome(Currency("USD"))
           events.head.source must_== Source.Tinkoff
         }
+      }
+
+      List("currency" -> "currency", "bond" -> "bond", "futures" -> "futures contract").foreach {
+        case (instrumentType, description) =>
+          s"returns no dividends for a $description without requesting them" >> {
+            for {
+              instruments <- TcsMarketDataFakes.instrumentsService(
+                Map(
+                  ticker.value -> IO.pure(
+                    InstrumentResponse(instrument =
+                      Some(instrument(instrumentType = instrumentType))
+                    )
+                  )
+                )
+              )
+              marketData <- TcsMarketDataFakes.marketDataService()
+              source <- buildSource(instruments, marketData)
+              events <- source.dividends(ticker, since, until)
+              calls <- instruments.getDividendsCalls
+            } yield {
+              events must beEmpty
+              calls must beEmpty
+            }
+          }
+      }
+
+      "reads dividends for an ETF" >> {
+        for {
+          instruments <- TcsMarketDataFakes.instrumentsService(
+            Map(
+              ticker.value -> IO
+                .pure(InstrumentResponse(instrument = Some(instrument(instrumentType = etfType))))
+            ),
+            dividends = Map(figi -> IO.pure(GetDividendsResponse(Seq(dividend(Some(lastBuyDate))))))
+          )
+          marketData <- TcsMarketDataFakes.marketDataService()
+          source <- buildSource(instruments, marketData)
+          events <- source.dividends(ticker, since, until)
+        } yield events.map(_.exDate) must_== List(LocalDate.of(2024, 5, 11))
+      }
+
+      "broker rejection" >> {
+        def rejected(instrumentType: String) =
+          for {
+            instruments <- TcsMarketDataFakes.instrumentsService(
+              Map(
+                ticker.value -> IO.pure(
+                  InstrumentResponse(instrument = Some(instrument(instrumentType = instrumentType)))
+                )
+              ),
+              dividends = Map(
+                figi -> IO
+                  .raiseError(Status.INVALID_ARGUMENT.withDescription("30054").asRuntimeException())
+              )
+            )
+            marketData <- TcsMarketDataFakes.marketDataService()
+            source <- buildSource(instruments, marketData)
+            result <- source
+              .dividends(ticker, since, until)
+              .attempt
+          } yield result must beLeft[Throwable].like { case MarketDataError.Other(message, _) =>
+            message must_== "30054"
+          }
+
+        "reports the error for shares" >> rejected("share")
+        "reports the error for ETFs" >> rejected(etfType)
       }
 
       "skips entries without a last buy date" >> {
@@ -388,7 +457,7 @@ class TcsMarketDataSourceSpec extends Specification with CatsEffect {
           )
           marketData <- TcsMarketDataFakes.marketDataService()
           source <- buildSource(instruments, marketData)
-          events <- source.dividends(ticker, LocalDate.of(2024, 1, 1), LocalDate.of(2024, 12, 31))
+          events <- source.dividends(ticker, since, until)
         } yield events must beEmpty
       }
 
@@ -397,16 +466,13 @@ class TcsMarketDataSourceSpec extends Specification with CatsEffect {
           instruments <- TcsMarketDataFakes.instrumentsService(
             Map(ticker.value -> IO.pure(InstrumentResponse(instrument = Some(instrument())))),
             dividends = Map(
-              figi -> IO.pure(
-                GetDividendsResponse(
-                  Seq(dividend(Some(LocalDate.of(2024, 5, 10)), units = 0, nano = 0))
-                )
-              )
+              figi -> IO
+                .pure(GetDividendsResponse(Seq(dividend(Some(lastBuyDate), units = 0, nano = 0))))
             )
           )
           marketData <- TcsMarketDataFakes.marketDataService()
           source <- buildSource(instruments, marketData)
-          events <- source.dividends(ticker, LocalDate.of(2024, 1, 1), LocalDate.of(2024, 12, 31))
+          events <- source.dividends(ticker, since, until)
         } yield events must beEmpty
       }
 
@@ -418,7 +484,7 @@ class TcsMarketDataSourceSpec extends Specification with CatsEffect {
           marketData <- TcsMarketDataFakes.marketDataService()
           source <- buildSource(instruments, marketData)
           result <- source
-            .dividends(ticker, LocalDate.of(2024, 1, 1), LocalDate.of(2024, 12, 31))
+            .dividends(ticker, since, until)
             .attempt
         } yield result must beLeft(MarketDataError.NotFound(ticker))
       }

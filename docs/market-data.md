@@ -272,8 +272,10 @@ Errors map from the gRPC `Status` code of a `StatusRuntimeException` (any other 
 
 ### Tinkoff dividends
 
-`TcsMarketDataSource.dividends` calls `InstrumentsService.GetDividends(instrument_id, from, to)`
+For shares and ETFs, `TcsMarketDataSource.dividends` calls
+`InstrumentsService.GetDividends(instrument_id, from, to)`
 with the cached FIGI as `instrument_id` (same resolution/caching as `dailyBars`/`latestQuote`).
+For other resolved instrument types it returns an empty list without requesting dividends.
 Tinkoff's `Dividend` message has no explicit ex-dividend date field, so **`exDate` is approximated
 as `last_buy_date + 1 day`** - the exchange convention that the ex-date is the first trading day on
 which a purchase no longer settles in time to land the buyer on the dividend register for that

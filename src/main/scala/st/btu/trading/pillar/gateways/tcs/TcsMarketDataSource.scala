@@ -11,7 +11,11 @@ import ru.tinkoff.piapi.contract.v1.instruments.*
 import ru.tinkoff.piapi.contract.v1.marketdata.*
 import st.btu.trading.pillar.facades.TcsGrpc
 import st.btu.trading.pillar.gateways.{MarketDataSource, TinkoffBoards}
-import st.btu.trading.pillar.gateways.tcs.TcsMarketDataSource.{InstrumentKey, TcsMarketDataConfig}
+import st.btu.trading.pillar.gateways.tcs.TcsMarketDataSource.{
+  DividendEligibleTypes,
+  InstrumentKey,
+  TcsMarketDataConfig
+}
 import st.btu.trading.pillar.models.domain.Currency
 import st.btu.trading.pillar.models.market.*
 import st.btu.trading.pillar.models.{HttpProxy, tcs}
@@ -95,17 +99,22 @@ final class TcsMarketDataSource[F[_]: Logging] private (
   def dividends(ticker: Ticker, since: LocalDate, until: LocalDate): F[List[DividendEvent]] =
     for {
       instrument <- resolveInstrument(ticker)
-      resp <- F.adaptError(
-        instruments.getDividends(
-          GetDividendsRequest(
-            instrumentId = instrument.figi,
-            from = Some(toTimestamp(since.atStartOfDay(config.zone))),
-            to = Some(toTimestamp(until.plusDays(1).atStartOfDay(config.zone)))
-          ),
-          ()
-        )
-      )(mapStatus(ticker))
-    } yield resp.dividends.flatMap(toDividendEvent(ticker, _)).toList.sortBy(_.exDate.toEpochDay)
+      events <-
+        if (!DividendEligibleTypes.contains(instrument.instrumentType))
+          F.pure(List.empty[DividendEvent])
+        else
+          F.adaptError(
+            instruments.getDividends(
+              GetDividendsRequest(
+                instrumentId = instrument.figi,
+                from = Some(toTimestamp(since.atStartOfDay(config.zone))),
+                to = Some(toTimestamp(until.plusDays(1).atStartOfDay(config.zone)))
+              ),
+              ()
+            )
+          )(mapStatus(ticker))
+            .map(_.dividends.flatMap(toDividendEvent(ticker, _)).toList.sortBy(_.exDate.toEpochDay))
+    } yield events
 
   private def toDividendEvent(ticker: Ticker, d: Dividend): Option[DividendEvent] =
     d.lastBuyDate.map(t => toZonedDateTime(t).toLocalDate.plusDays(1)).flatMap { exDate =>
@@ -228,6 +237,8 @@ final class TcsMarketDataSource[F[_]: Logging] private (
 }
 
 object TcsMarketDataSource {
+
+  private val DividendEligibleTypes = Set("share", "etf")
 
   // A ticker as listed on one board, the key its resolved instrument is cached under: the same
   // ticker has a different instrument on each board.
