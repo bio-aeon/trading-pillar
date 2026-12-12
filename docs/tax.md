@@ -68,20 +68,20 @@ a sale's cost basis has several when it consumes lots paid in different currenci
 | Operation kind | Lot's `unitCost` |
 |---|---|
 | `buy` | `\|amount\| / quantity` in the operation's currency, **plus** that day's pro-rated fee shares for this instrument, each in the currency of its fee (see below) |
-| `security_in` | the cost entered for it, divided by its units, in the currency of that cost; else the operation's own `price` in the operation's currency, or nothing when the broker gives none - see ["Transfers in with an entered cost"](#transfers-in-with-an-entered-cost) |
+| `security_in` | each [reviewed acquisition lot](#transfers-with-reviewed-acquisition-lots) at its own unit cost, or one lot at the [entered cost](#transfers-in-with-an-entered-cost) divided by its units. An unreviewed transfer uses the operation's own price when supplied or a zero cost. |
 | `stock_dividend`, `reward` | the operation's own `price`, the market value per unit, in the operation's currency, or nothing when it gives none - see ["Stock dividends"](#stock-dividends) and ["Rewards"](#rewards) |
 
 No operation of an instrument in `futures` opens a lot, whatever its kind: see
 ["Futures"](#futures).
 
-A lot's `quantity` is the operation's `quantity`, which is the **executed** units. A buy that was
-only partly filled opens a lot of the units that were filled, costed over those units: its `amount`
-is the payment for them. A buy that executed no units opens no lot.
+A buy opens a lot for its **executed** units, with the payment costed over those units. A buy that
+executed no units opens no lot. A reviewed transfer opens each entered acquisition lot with its own
+quantity and original acquisition date. Other lots use the operation's quantity and UTC date, except
+a transfer with an entered single cost uses that cost's acquisition date when supplied and the
+transfer's UTC date otherwise.
 
-`acquiredOn` is the operation's date (`AccountOperation.occurredOn`, `occurredAt` as a UTC date, the
-same convention `PortfolioValuationServiceImpl` uses throughout). Every buy opens its **own** lot -
-same-day buys of the same instrument are never merged into one lot, so each keeps its own `unitCost`
-even when they land on the same date.
+Every buy opens its **own** lot - same-day buys of the same instrument are never merged into one
+lot, so each keeps its own `unitCost` even when they land on the same date.
 
 An instrument's lots are kept oldest first by `acquiredOn`, which a purchase keeps by itself. A lot
 that a corporate action carries over keeps the date of the lot it comes from, and so goes before
@@ -316,6 +316,27 @@ for `annualReport` and for `openLots` alike. The currency of a cost needs a rate
 like any other, so the service loads the bars of the currencies of the costs too, and the held
 instruments service puts their rate tickers on the watchlist (see
 [`market-data.md`](market-data.md#rate-tickers-on-the-watchlist)).
+
+### Transfers with reviewed acquisition lots
+
+A `TransferLotOverride` identifies one instrument and the incoming operations of one transfer
+event. Each `TransferLotMember` gives the operation ref, reviewed quantity and reviewed occurrence.
+Each `TransferAcquisitionLot` gives its quantity, total cost, cost currency and original
+acquisition date. The lots must add up exactly to the transferred units. Acquisition dates may be
+as early as the original purchase and must be on or before the first transfer's UTC date.
+
+`TaxLots.fifoWithTransferLots` replays the original operations and applies each override once, at
+the last member in FIFO chronology. The original acquisition dates determine FIFO order and
+holding periods, with the lot entry order breaking ties. A reviewed allocation takes precedence
+over an entered single cost for its member refs. The ledger reports an error for a missing or
+changed member, duplicate assignment, invalid lot or quantity, or a lot-affecting step on the
+instrument between members. Grouped corporate actions count at the point where they take effect.
+
+The `TaxServiceImpl.create` overload that accepts `TransferLotOverrideStorage` uses retained
+history when an account has reviewed overrides. The annual report includes the lots' cost
+currencies in its sale-date rates and can read a preceding bar for older sales. The corresponding
+held-instruments service also adds rate tickers for these currencies. See
+[`TransferLotOverrideStorage`](storage-contracts.md#transferlotoverridestoragef_).
 
 ### Rewards
 

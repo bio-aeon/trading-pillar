@@ -32,7 +32,8 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
   directory: InstrumentDirectory[F],
   sources: MarketDataSources[F],
   rates: RateTickerConfig,
-  disposalInputs: Option[HeldInstrumentsServiceImpl.DisposalInputs[F]]
+  disposalInputs: Option[HeldInstrumentsServiceImpl.DisposalInputs[F]],
+  transferLotOverrides: Option[TransferLotOverrideStorage[F]]
 )(implicit F: MonadThrow[F], clock: Clock[F])
     extends HeldInstrumentsService[F] {
   import HeldInstrumentsServiceImpl.*
@@ -59,6 +60,11 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
       instruments = held.filterNot(_.expiredOn(today))
       _ <- removeExpiredFutures(account.id, history, held, instruments, today)
       costs <- transferCosts.byAccount(account.id)
+      lotCurrencies <- transferLotOverrides.fold(F.pure(Set.empty[Currency])) { storage =>
+        storage.byAccount(account.id).map { overrides =>
+          overrides.iterator.flatMap(_.lots.toList.iterator.map(_.currency)).toSet
+        }
+      }
       disposalCurrencies <- disposalInputs.fold(F.pure(Set.empty[Currency])) { inputs =>
         for {
           disposals <- inputs.storage.byAccount(account.id)
@@ -77,7 +83,7 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
       _ <- instruments.distinctBy(_.ticker).traverse_(watch(account.id, listed, now, _))
       _ <- addRateTickers(
         account.id,
-        currenciesOf(history, instruments, costs) ++ disposalCurrencies,
+        currenciesOf(history, instruments, costs) ++ disposalCurrencies ++ lotCurrencies,
         now
       )
     } yield ()
@@ -295,6 +301,7 @@ object HeldInstrumentsServiceImpl {
       directory,
       sources,
       rates,
+      None,
       None
     )
 
@@ -319,7 +326,34 @@ object HeldInstrumentsServiceImpl {
       directory,
       sources,
       rates,
-      Some(DisposalInputs(operations, transferDisposals))
+      Some(DisposalInputs(operations, transferDisposals)),
+      None
+    )
+
+  /** Also discovers rates for the currencies in reviewed acquisition lots. */
+  def create[I[_]: Functor, F[_]: MonadThrow: Clock](
+    accounts: AccountStorage[F],
+    operations: AccountOperationStorage.RetainedHistory[F],
+    transferCosts: TransferCostStorage[F],
+    watchlist: WatchlistStorage[F],
+    tickerSources: TickerSourceStorage[F],
+    directory: InstrumentDirectory[F],
+    sources: MarketDataSources[F],
+    rates: RateTickerConfig,
+    transferDisposals: TransferDisposalStorage[F],
+    transferLotOverrides: TransferLotOverrideStorage[F]
+  )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
+    make(
+      accounts,
+      operations,
+      transferCosts,
+      watchlist,
+      tickerSources,
+      directory,
+      sources,
+      rates,
+      Some(DisposalInputs(operations, transferDisposals)),
+      Some(transferLotOverrides)
     )
 
   private def make[I[_]: Functor, F[_]: MonadThrow: Clock](
@@ -331,7 +365,8 @@ object HeldInstrumentsServiceImpl {
     directory: InstrumentDirectory[F],
     sources: MarketDataSources[F],
     rates: RateTickerConfig,
-    disposalInputs: Option[DisposalInputs[F]]
+    disposalInputs: Option[DisposalInputs[F]],
+    transferLotOverrides: Option[TransferLotOverrideStorage[F]]
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     logs
       .forService[HeldInstrumentsService[F]]
@@ -345,7 +380,8 @@ object HeldInstrumentsServiceImpl {
           directory,
           sources,
           rates,
-          disposalInputs
+          disposalInputs,
+          transferLotOverrides
         )
       )
 }

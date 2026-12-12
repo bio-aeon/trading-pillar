@@ -6,7 +6,8 @@ import st.btu.trading.pillar.models.market.Ticker
 import st.btu.trading.pillar.storages.{
   CorporateActionAllocationStorage,
   TransferCostStorage,
-  TransferDisposalStorage
+  TransferDisposalStorage,
+  TransferLotOverrideStorage
 }
 import st.btu.trading.pillar.tax.*
 
@@ -97,6 +98,14 @@ object TaxFakes {
           state.get.map(_.getOrElse(accountId, Nil))
       }
     }
+
+  def transferLotOverrideStorage(
+    overrides: Map[AccountId, List[TransferLotOverride]] = Map.empty
+  ): IO[TransferLotOverrideStorage[IO]] =
+    IO.pure(new TransferLotOverrideStorage[IO] {
+      def byAccount(accountId: AccountId): IO[List[TransferLotOverride]] =
+        IO.pure(overrides.getOrElse(accountId, Nil))
+    })
 
   trait FakeCorporateActionAllocationStorage extends CorporateActionAllocationStorage[IO]
 

@@ -219,6 +219,20 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
     "sync" >> {
 
       "the statements asked for" >> {
+        "keep consecutive dates on their own side of the new year" >> {
+          for {
+            f <- fixture(
+              config.copy(historyStart = Some(LocalDate.of(2024, 12, 27)), windowDays = 30),
+              at = Instant.parse("2025-01-26T15:00:00Z")
+            )
+            _ <- f.service.sync
+            windows <- f.windows
+          } yield windows must_== List(
+            window("2024-12-27", "2024-12-31"),
+            window("2025-01-01", "2025-01-25")
+          )
+        }
+
         "begin on the configured date when nothing is stored, and end the day before today" >> {
           for {
             f <- fixture()
@@ -237,7 +251,14 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
             f <- fixture(config.copy(historyStart = None, windowDays = 5000))
             _ <- f.service.sync
             windows <- f.windows
-          } yield windows must_== List(window("2022-01-01", "2026-11-08"))
+          } yield windows must_== List(
+            window("2022-01-01", "2022-12-31"),
+            window("2023-01-01", "2023-12-31"),
+            window("2024-01-01", "2024-12-30"),
+            window("2024-12-31", "2024-12-31"),
+            window("2025-01-01", "2025-12-31"),
+            window("2026-01-01", "2026-11-08")
+          )
         }
 
         "never begin before the earliest date IB keeps, whatever date is configured" >> {
@@ -247,7 +268,14 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
             )
             _ <- f.service.sync
             windows <- f.windows
-          } yield windows must_== List(window("2022-01-01", "2026-11-08"))
+          } yield windows must_== List(
+            window("2022-01-01", "2022-12-31"),
+            window("2023-01-01", "2023-12-31"),
+            window("2024-01-01", "2024-12-30"),
+            window("2024-12-31", "2024-12-31"),
+            window("2025-01-01", "2025-12-31"),
+            window("2026-01-01", "2026-11-08")
+          )
         }
 
         "begin on the earliest date IB keeps of the new year, once the year has turned" >> {
@@ -258,7 +286,14 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
             )
             _ <- f.service.sync
             windows <- f.windows
-          } yield windows must_== List(window("2023-01-01", "2027-01-01"))
+          } yield windows must_== List(
+            window("2023-01-01", "2023-12-31"),
+            window("2024-01-01", "2024-12-30"),
+            window("2024-12-31", "2024-12-31"),
+            window("2025-01-01", "2025-12-31"),
+            window("2026-01-01", "2026-12-31"),
+            window("2027-01-01", "2027-01-01")
+          )
         }
 
         "begin the configured number of days before the latest stored report date" >> {

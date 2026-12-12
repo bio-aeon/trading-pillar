@@ -175,6 +175,8 @@ object IbkrSyncServiceImpl {
   // How many rows a storage call records.
   private val RecordBatchSize = 500
 
+  private val MaxStatementDays = 365
+
   private val CorporateActionsAlert = "ibkr-corporate-actions"
 
   // The rows a window with corporate action legs reads besides its own.
@@ -202,14 +204,17 @@ object IbkrSyncServiceImpl {
       }
   }
 
-  // Consecutive windows of `length` days from `from` to `to`, the last one cut short at `to`.
   private[services] def windowsBetween(from: LocalDate, to: LocalDate, length: Int): List[Window] =
     Iterator
-      .iterate(from)(_.plusDays(length.toLong))
-      .takeWhile(!_.isAfter(to))
-      .map { start =>
-        val end = start.plusDays(length.toLong - 1)
-        Window(start, if (end.isAfter(to)) to else end)
+      .unfold(from) { start =>
+        Option.when(!start.isAfter(to)) {
+          val end = List(
+            start.plusDays(length.min(MaxStatementDays).toLong - 1),
+            start.withDayOfYear(start.lengthOfYear()),
+            to
+          ).min
+          (Window(start, end), end.plusDays(1))
+        }
       }
       .toList
 

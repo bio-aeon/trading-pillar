@@ -1,5 +1,6 @@
 package st.btu.trading.pillar.tax
 
+import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.effect.testing.specs2.CatsEffect
 import org.specs2.mutable.Specification
@@ -77,7 +78,8 @@ class TaxServiceImplSpec extends Specification with CatsEffect {
     config: TaxConfig = TaxConfig(),
     allocations: List[CorporateActionAllocation] = Nil,
     transferCosts: Map[AccountId, List[TransferCost]] = Map.empty,
-    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty
+    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty,
+    overrides: Option[Map[AccountId, List[TransferLotOverride]]] = None
   ): IO[TaxService[IO]] =
     for {
       operations <- AnalyticsFakes.accountOperationStorage(ops)
@@ -85,19 +87,34 @@ class TaxServiceImplSpec extends Specification with CatsEffect {
         TaxFakes.corporateActionAllocationStorage(Map(accountId -> allocations))
       costStorage <- TaxFakes.transferCostStorage(transferCosts)
       disposalStorage <- TaxFakes.transferDisposalStorage(disposals)
+      overrideStorage <- TaxFakes.transferLotOverrideStorage(overrides.getOrElse(Map.empty))
       instrumentDirectory <- MarketDataFakes.instrumentDirectory(directory)
       priceHistory <- MarketDataFakes.priceHistoryStorage(bars)
       sources <- MarketDataFakes.marketDataSources(settings = settings)
-    } yield TaxServiceImpl.create[IO](
-      operations,
-      allocationStorage,
-      costStorage,
-      instrumentDirectory,
-      sources,
-      priceHistory,
-      config,
-      disposalStorage
-    )
+    } yield
+      if (overrides.isDefined)
+        TaxServiceImpl.create[IO](
+          operations,
+          allocationStorage,
+          costStorage,
+          instrumentDirectory,
+          sources,
+          priceHistory,
+          config,
+          disposalStorage,
+          overrideStorage
+        )
+      else
+        TaxServiceImpl.create[IO](
+          operations,
+          allocationStorage,
+          costStorage,
+          instrumentDirectory,
+          sources,
+          priceHistory,
+          config,
+          disposalStorage
+        )
 
   "TaxServiceImpl" >> {
     "annualReport" >> {
@@ -301,6 +318,33 @@ class TaxServiceImplSpec extends Specification with CatsEffect {
           } yield {
             report.realizedGains must_== BigDecimal(0)
             report.unconverted must_== 1
+          }
+        }
+      }
+
+      "reviewed acquisition lots" >> {
+        "use retained transfers and a preceding rate in an older sale year" >> {
+          val transfer =
+            op(OperationKind.SecurityIn, 0, LocalDate.of(1970, 1, 1), Some("COIN"), 2)
+          val sale = op(OperationKind.Sell, 500, LocalDate.of(2000, 1, 2), Some("COIN"), -2)
+          val overrideLots = TransferLotOverride(
+            instrumentKey("COIN"),
+            NonEmptyList.one(
+              TransferLotMember(transfer.ref, transfer.quantity, transfer.occurredAt)
+            ),
+            NonEmptyList.one(TransferAcquisitionLot(2, 100, eur, LocalDate.of(1969, 1, 1)))
+          )
+          val bars = List(fxBar(Ticker("EURRUB=X"), LocalDate.of(1999, 12, 31), 2))
+          for {
+            service <- build(
+              List(transfer, sale),
+              bars = bars,
+              overrides = Some(Map(accountId -> List(overrideLots)))
+            )
+            report <- service.annualReport(accountId, 2000)
+          } yield {
+            report.realizedGains must_== BigDecimal(300)
+            report.unconverted must_== 0
           }
         }
       }

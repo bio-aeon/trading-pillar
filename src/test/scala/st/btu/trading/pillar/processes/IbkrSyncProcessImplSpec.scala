@@ -299,8 +299,7 @@ class IbkrSyncProcessImplSpec extends Specification with CatsEffect {
               .resource[IO, IO](
                 ibkrAccounts,
                 FlexToken("token"),
-                // From 1 January four years back, which is never after yesterday.
-                IbkrSyncConfig(windowDays = 5000),
+                IbkrSyncConfig(historyStart = Some(LocalDate.of(1969, 1, 1)), windowDays = 5000),
                 interval,
                 storage,
                 storage,

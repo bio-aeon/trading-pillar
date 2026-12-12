@@ -1,5 +1,6 @@
 package st.btu.trading.pillar.services
 
+import cats.data.NonEmptyList
 import cats.effect.testing.specs2.CatsEffect
 import cats.effect.{Clock, IO, Ref}
 import org.specs2.mutable.Specification
@@ -8,7 +9,7 @@ import st.btu.trading.pillar.models.Account
 import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.market.*
 import st.btu.trading.pillar.storages.{AccountStorage, TickerSourceStorage, WatchlistStorage}
-import st.btu.trading.pillar.tax.{TransferCost, TransferDisposal}
+import st.btu.trading.pillar.tax.*
 import st.btu.trading.pillar.testkit.AnalyticsFakes.accountOperation
 import st.btu.trading.pillar.testkit.MarketDataFakes.{
   FakeTickerSourceStorage,
@@ -194,7 +195,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
     logging: Logging[IO] = plainLogging,
     rates: RateTickerConfig = noRates,
     transferCosts: Map[AccountId, List[TransferCost]] = Map.empty,
-    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty
+    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty,
+    overrides: Map[AccountId, List[TransferLotOverride]] = Map.empty
   ): IO[HeldInstrumentsService[IO]] = {
     implicit val clock: Clock[IO] = McpFakes.clockAt(now)
     implicit val logs: Logs[IO, IO] = Logs.const[IO, IO](logging)
@@ -202,6 +204,7 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
       operationStorage <- AnalyticsFakes.accountOperationStorage(operations)
       costStorage <- TaxFakes.transferCostStorage(transferCosts)
       disposalStorage <- TaxFakes.transferDisposalStorage(disposals)
+      overrideStorage <- TaxFakes.transferLotOverrideStorage(overrides)
       service <- HeldInstrumentsServiceImpl.create[IO, IO](
         accounts,
         operationStorage,
@@ -211,7 +214,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
         directory,
         sources,
         rates,
-        disposalStorage
+        disposalStorage,
+        overrideStorage
       )
     } yield service
   }
@@ -232,7 +236,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
     logging: Logging[IO] = plainLogging,
     rates: RateTickerConfig = noRates,
     transferCosts: Map[AccountId, List[TransferCost]] = Map.empty,
-    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty
+    disposals: Map[AccountId, List[TransferDisposal]] = Map.empty,
+    overrides: Map[AccountId, List[TransferLotOverride]] = Map.empty
   ): IO[Fixture] =
     for {
       accountStorage <- AnalyticsFakes.accountStorage(accounts)
@@ -249,7 +254,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
         logging,
         rates,
         transferCosts,
-        disposals
+        disposals,
+        overrides
       )
     } yield Fixture(watchlistStorage, settingsStorage, service)
 
@@ -771,6 +777,28 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
             _ <- f.service.addToWatchlists
             items <- f.watchlist.items
           } yield items must_== List(rate(tinkoff, "EURUSD=X", "EUR"))
+        }
+
+        "include currencies used only in reviewed acquisition lots" >> {
+          val transfer = moved(tinkoff, "F1", 2).copy(kind = OperationKind.SecurityIn)
+          val allocation = TransferLotOverride(
+            sber.instrument,
+            NonEmptyList.one(
+              TransferLotMember(transfer.ref, transfer.quantity, transfer.occurredAt)
+            ),
+            NonEmptyList.one(
+              TransferAcquisitionLot(2, 100, Currency("EUR"), LocalDate.of(2020, 1, 1))
+            )
+          )
+          for {
+            f <- fixture(
+              operations = List(transfer.copy(currency = Currency("USD"))),
+              rates = dollars,
+              overrides = Map(tinkoff.id -> List(allocation))
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must contain(rate(tinkoff, "EURUSD=X", "EUR"))
         }
 
         "are added for the currency of a cost entered for a transfer in, though no operation is in it" >> {

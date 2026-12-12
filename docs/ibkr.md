@@ -237,7 +237,8 @@ final case class IbkrOpenPositions(day: LocalDate, zone: ZoneId, positions: List
   stored again, and `historyStart` counts no more.
 - The last window ends on the day before today in `statementZone`. IB books a day's rows after its
   close, so today's statement is not complete. That zone also decides which day is today.
-- A window is at most `windowDays` days of report dates. When IB cannot generate one (the client
+- A window is at most `windowDays` report dates, capped at 365 inclusive dates, and never crosses
+  a calendar year. When IB cannot generate one (the client
   fails with `RetriesExhausted` and the code 1001), the window is read again as two halves, and a
   half that fails in the same way is halved again, down to a single day. A single day that cannot
   be generated fails the sync.

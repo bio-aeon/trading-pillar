@@ -703,9 +703,9 @@ final case class RateTickerConfig(baseCurrencies: Set[Currency], fxTickers: Map[
 
 For each account the step collects the currencies that its executed operations are in, whatever
 their kind, the currency each held instrument is priced in, which is the currency of its broker
-record, and the currency of each cost entered for a transfer in (see
-[`tax.md`](tax.md#transfers-in-with-an-entered-cost)), read from `TransferCostStorage`, since a gain
-converts that cost on the day of the sale. For each of those currencies and each base currency other
+record, and the currencies of entered transfer costs and
+[reviewed acquisition lots](tax.md#transfers-with-reviewed-acquisition-lots). The tax report
+converts those costs on the day of the sale. For each of those currencies and each base currency other
 than itself, `FxRates.rateTicker` gives the ticker. A ticker the account's watchlist lacks, in any state, is added enabled with the
 note `Added for the exchange rate of <currency>`, and logged. An entry that exists is left as it is,
 a disabled one included, and no source setting is written for a rate ticker: it is read from the

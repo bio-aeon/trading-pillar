@@ -1,20 +1,23 @@
 package st.btu.trading.pillar.tax
 
+import cats.data.NonEmptyList
+import cats.syntax.traverse.*
 import st.btu.trading.pillar.analytics.Proportions
 import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.market.Ticker
 import st.btu.trading.pillar.strategy.indicators.Indicators.divide
 import st.btu.trading.pillar.tax.Costs.{over, perUnit, plus, times}
 
+import java.math.BigDecimal as JBigDecimal
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import scala.math.BigDecimal.RoundingMode
 
-/** Pure FIFO cost-basis engine over an account's executed operations. One `Lot` is opened per buy,
-  * security-transfer-in, stock dividend or reward operation that added units; a sell consumes the
-  * oldest open lots first, partially when the sell falls inside a lot, and always produces exactly
-  * one `RealizedGain`. A security transfer out consumes the oldest open lots the same way and
-  * realizes a gain only when its ref has entered disposal proceeds.
+/** Pure FIFO cost-basis engine over an account's executed operations. A buy, stock dividend or
+  * reward that adds units opens a lot. Transfers in can open several reviewed acquisition lots. A
+  * sell consumes the oldest open lots first and always produces exactly one `RealizedGain`. A
+  * security transfer out consumes the oldest lots and realizes a gain when it has entered disposal
+  * proceeds.
   *
   * A lot keeps its cost in the currencies it was paid in, and a sale reports the cost of the lots
   * it consumed in those currencies, for the report to convert on the day of the sale.
@@ -63,22 +66,69 @@ object TaxLots {
     futures: Set[InstrumentKey] = Set.empty,
     transferDisposals: List[TransferDisposal] = Nil
   ): LotLedger = {
+    val ordered = orderedEntries(operations, futures)
+    foldLots(
+      ordered,
+      stepsOf(ordered),
+      tickerOf,
+      allocations,
+      transferCosts,
+      transferDisposals,
+      Map.empty
+    )
+  }
+
+  /** Replays all operations of one account with reviewed acquisition lots. Each override must match
+    * its eligible transfer rows and fully cover their units. Lots become available at the last
+    * member in FIFO chronology, and their original acquisition dates determine FIFO order. An
+    * invalid override returns an error before any lots are replayed.
+    */
+  def fifoWithTransferLots(
+    operations: List[AccountOperation],
+    tickerOf: InstrumentKey => Option[Ticker],
+    transferLotOverrides: List[TransferLotOverride],
+    allocations: List[CorporateActionAllocation] = Nil,
+    transferCosts: List[TransferCost] = Nil,
+    futures: Set[InstrumentKey] = Set.empty,
+    transferDisposals: List[TransferDisposal] = Nil
+  ): Either[TransferLotOverrideError, LotLedger] = {
+    val ordered = orderedEntries(operations, futures)
+    val steps = stepsOf(ordered)
+    reviewedTransfers(steps.toVector, transferLotOverrides).map { lots =>
+      foldLots(ordered, steps, tickerOf, allocations, transferCosts, transferDisposals, lots)
+    }
+  }
+
+  private def orderedEntries(
+    operations: List[AccountOperation],
+    futures: Set[InstrumentKey]
+  ): List[OnInstrument] =
     // One chronological order for the whole account: the operation's instant, then its ref as a
     // tiebreaker for same-instant operations.
-    val ordered = operations
+    operations
       .filter(_.state == OperationState.Executed)
       .flatMap(op => op.instrument.filterNot(futures).map(OnInstrument(_, op)))
       .sortBy(entry => (entry.operation.occurredAt, entry.operation.ref.value))
 
+  private def foldLots(
+    ordered: List[OnInstrument],
+    steps: List[Step],
+    tickerOf: InstrumentKey => Option[Ticker],
+    allocations: List[CorporateActionAllocation],
+    transferCosts: List[TransferCost],
+    transferDisposals: List[TransferDisposal],
+    transferLots: Map[OperationRef, TransferLotApplication]
+  ): LotLedger = {
     val fold =
       new Fold(
         FeePools.of(ordered),
         tickerOf,
         allocations,
         transferCosts.map(cost => cost.ref -> cost).toMap,
-        transferDisposals.map(disposal => disposal.ref -> disposal).toMap
+        transferDisposals.map(disposal => disposal.ref -> disposal).toMap,
+        transferLots
       )
-    val end = stepsOf(ordered).foldLeft(State.empty)(fold(_, _))
+    val end = steps.foldLeft(State.empty)(fold(_, _))
 
     LotLedger(
       end.open,
@@ -100,6 +150,113 @@ object TaxLots {
 
     // The operations of one group, dated by the first of them.
     case Group(date: LocalDate, legs: List[OnInstrument])
+  }
+
+  private final case class TransferStep(entry: OnInstrument, index: Int)
+
+  private enum TransferLotApplication {
+    case EarlierMember
+    case Open(lots: NonEmptyList[TransferAcquisitionLot])
+  }
+
+  private def reviewedTransfers(
+    steps: Vector[Step],
+    overrides: List[TransferLotOverride]
+  ): Either[TransferLotOverrideError, Map[OperationRef, TransferLotApplication]] = {
+    val refs = overrides.flatMap(_.members.toList.map(_.ref))
+    val eligible = steps.iterator.zipWithIndex
+      .collect {
+        case (Step.Single(entry), index)
+            if entry.operation.kind == OperationKind.SecurityIn && entry.operation.quantity > Zero =>
+          entry.operation.ref -> TransferStep(entry, index)
+      }
+      .toList
+      .groupMap(_._1)(_._2)
+
+    refs.diff(refs.distinct).headOption match {
+      case Some(ref) => Left(TransferLotOverrideError.RepeatedMember(ref))
+      case None =>
+        overrides
+          .traverse { overrideLots =>
+            reviewedMembers(overrideLots, eligible).flatMap { members =>
+              reviewedLots(steps, overrideLots, members)
+            }
+          }
+          .map(_.flatten.toMap)
+    }
+  }
+
+  private def reviewedMembers(
+    overrideLots: TransferLotOverride,
+    eligible: Map[OperationRef, List[TransferStep]]
+  ): Either[TransferLotOverrideError, NonEmptyList[TransferStep]] =
+    overrideLots.members.traverse { member =>
+      eligible.get(member.ref) match {
+        case Some(found :: Nil) =>
+          val entry = found.entry
+          val op = entry.operation
+          Either.cond(
+            entry.instrument == overrideLots.instrument && op.quantity == member.quantity &&
+              op.occurredAt == member.occurredAt,
+            found,
+            TransferLotOverrideError.ChangedMember(member.ref)
+          )
+        case _ => Left(TransferLotOverrideError.IneligibleMember(member.ref))
+      }
+    }
+
+  private def reviewedLots(
+    steps: Vector[Step],
+    overrideLots: TransferLotOverride,
+    members: NonEmptyList[TransferStep]
+  ): Either[TransferLotOverrideError, List[(OperationRef, TransferLotApplication)]] = {
+    val first = members.toList.minBy(_.index)
+    val last = members.toList.maxBy(_.index)
+    val firstOp = first.entry.operation
+    val refs = overrideLots.members.toList.map(_.ref)
+    val lots = overrideLots.lots.toList
+    val validLots = lots.forall(lot =>
+      lot.quantity.signum > 0 && lot.cost.signum >= 0 && lot.currency.value.trim.nonEmpty &&
+        !lot.acquiredOn.isAfter(firstOp.occurredOn)
+    )
+    val sameAccount = members.forall(_.entry.operation.accountId == firstOp.accountId)
+    val quantity = quantitySum(members.toList.iterator.map(_.entry.operation.quantity))
+    val selected = refs.toSet
+    val intervenes = steps.slice(first.index + 1, last.index).exists {
+      case Step.Single(entry) =>
+        entry.instrument == overrideLots.instrument && !selected(entry.operation.ref) &&
+        changesLots(entry.operation)
+      case Step.Group(_, legs) => legs.exists(_.instrument == overrideLots.instrument)
+    }
+
+    if (!sameAccount) Left(TransferLotOverrideError.IneligibleMember(firstOp.ref))
+    else if (!validLots) Left(TransferLotOverrideError.InvalidLot(firstOp.ref))
+    else if (quantitySum(lots.iterator.map(_.quantity)).compareTo(quantity) != 0)
+      Left(TransferLotOverrideError.QuantityMismatch(firstOp.ref))
+    else if (intervenes) Left(TransferLotOverrideError.InterveningOperation(firstOp.ref))
+    else {
+      val lastRef = last.entry.operation.ref
+      val earlier = refs.filterNot(_ == lastRef).map(_ -> TransferLotApplication.EarlierMember)
+      Right(earlier :+ (lastRef -> TransferLotApplication.Open(overrideLots.lots)))
+    }
+  }
+
+  private def quantitySum(quantities: Iterator[BigDecimal]): JBigDecimal =
+    quantities.foldLeft(JBigDecimal.ZERO)((sum, quantity) => sum.add(quantity.bigDecimal))
+
+  private def changesLots(operation: AccountOperation): Boolean = operation.kind match {
+    case OperationKind.Buy | OperationKind.SecurityIn =>
+      operation.quantity.signum > 0
+    case OperationKind.Sell | OperationKind.SecurityOut | OperationKind.StockDividend |
+        OperationKind.Reward =>
+      operation.quantity.signum != 0
+    case OperationKind.Split | OperationKind.Conversion | OperationKind.Spinoff =>
+      true
+    case OperationKind.Deposit | OperationKind.Withdrawal | OperationKind.Dividend |
+        OperationKind.Coupon | OperationKind.Interest | OperationKind.Fee | OperationKind.Tax |
+        OperationKind.Exchange | OperationKind.VariationMargin | OperationKind.RepoIncome |
+        OperationKind.Other =>
+      false
   }
 
   // The group's operations are applied once, where the fold reaches the first of them.
@@ -265,7 +422,8 @@ object TaxLots {
     tickerOf: InstrumentKey => Option[Ticker],
     allocations: List[CorporateActionAllocation],
     transferCosts: Map[OperationRef, TransferCost],
-    transferDisposals: Map[OperationRef, TransferDisposal]
+    transferDisposals: Map[OperationRef, TransferDisposal],
+    transferLots: Map[OperationRef, TransferLotApplication]
   ) {
 
     def apply(state: State, step: Step): State =
@@ -283,7 +441,15 @@ object TaxLots {
           val cost = Costs.in(op.currency, op.amount.abs).plus(fees.buyShares(entry))
           state.withLot(Lot(instrument, op.quantity, cost.perUnit(op.quantity), date))
         case OperationKind.SecurityIn =>
-          state.withLot(transferredIn(entry))
+          transferLots.get(op.ref) match {
+            case Some(TransferLotApplication.EarlierMember) => state
+            case Some(TransferLotApplication.Open(lots)) =>
+              lots.foldLeft(state) { (current, lot) =>
+                val unitCost = Costs.in(lot.currency, lot.cost).perUnit(lot.quantity)
+                current.withLot(Lot(instrument, lot.quantity, unitCost, lot.acquiredOn))
+              }
+            case None => state.withLot(transferredIn(entry))
+          }
         case OperationKind.Sell =>
           val shares = fees.sellShares(entry)
           realize(

@@ -677,6 +677,22 @@ be at least zero), `currency`, a nullable `acquired_on` date, `created_at`, and 
 whose `ref` names no executed `security_in` of an instrument, so a store that does not check that
 when it saves loses nothing.
 
+## `TransferLotOverrideStorage[F[_]]`
+
+```scala
+trait TransferLotOverrideStorage[F[_]] {
+  def byAccount(accountId: AccountId): F[List[TransferLotOverride]]
+}
+```
+
+Return the complete reviewed allocations for the account in one consistent read. Each allocation
+names the reviewed instrument, the stable refs, quantities and occurrences of its incoming
+transfer rows, and its acquisition lots in entry order. The lot order resolves equal acquisition
+dates. Save the members and lots atomically, and enforce uniqueness of a member ref within the
+account. Keep stable refs and reviewed values so they can be checked after broker retranslation.
+The tax service validates the allocations during replay, and the held-instruments service reads
+their cost currencies. See [reviewed acquisition lots](tax.md#transfers-with-reviewed-acquisition-lots).
+
 ## `CorrectionEntryStorage[F[_]]`
 
 ```scala
@@ -773,6 +789,7 @@ implementation runs its statements in one transaction.
 | `AllocationTargetStorage` | `allocation_targets` | none | `byAccount` |
 | `CorporateActionAllocationStorage` | `corporate_action_allocations` | none | `byAccount` |
 | `TransferCostStorage` | `transfer_costs` | none | `byAccount` |
+| `TransferLotOverrideStorage` | transfer lot overrides, reviewed members and acquisition lots | none | `byAccount` |
 | `CorrectionEntryStorage` | `correction_entries` / `correction_entry_legs` (and `account_operations`) | `recordTranslations` | `entries` |
 | `PaperStorage` | `paper_accounts` / `paper_orders` / `paper_positions` | `insertOrder`, `recordFill` | `account`, `positions`, `recentOrders` |
 
