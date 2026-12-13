@@ -10,8 +10,11 @@ object FlexError {
     */
   val StatementNotGenerated: Int = 1001
 
-  /** IB refused the request for a reason that waiting does not change, such as an expired token, an
-    * invalid token or an invalid query.
+  /** The code IB answers when the requested statement is not available. */
+  val StatementUnavailable: Int = 1003
+
+  /** IB refused the request without inviting an immediate retry, for example when the token is
+    * invalid or expired, the query is invalid, or the statement is unavailable for those dates.
     *
     * @param code
     *   IB's numeric error code

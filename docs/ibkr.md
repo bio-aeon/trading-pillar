@@ -133,7 +133,8 @@ goes by the code and not by the `Status`.
 |---|---|---|
 | 1001, 1004-1009, 1019, 1021 | Statement could not be generated, is incomplete or still being generated, data is not ready, the server is busy, or the statement could not be retrieved | waits `retryDelay` and calls again |
 | 1018 | Rate limit exceeded | waits `rateLimitDelay` and calls again |
-| every other code, among them 1003, 1010-1017 and 1020 | The request is refused: 1012 is an expired token, 1015 an invalid one, 1014 an invalid query | fails at once |
+| 1003 | Statement is not available | fails at once; the sync may retry with an earlier end date |
+| every other code, among them 1010-1017 and 1020 | The request is refused, for example because the token or query is invalid | fails at once |
 
 A call can also get no answer from IB at all. The client treats it like an answer that asks to be
 tried again, and waits `retryDelay` before it calls again, when:
@@ -145,7 +146,7 @@ Any other HTTP status that is not a success, such as 403 or 404, fails at once.
 
 Each step is called at most `maxAttempts` times. The client fails with a `FlexError`:
 
-- `Permanent(code, reason)` for a refusal that waiting does not change;
+- `Permanent(code, reason)` for a refusal that does not invite an immediate retry;
 - `RetriesExhausted(code, reason, attempts)` when the attempts ran out on IB's answers, with the
   last code;
 - `Unreachable(detail)` when the attempts ran out on calls that got no answer, with the last
@@ -235,15 +236,23 @@ final case class IbkrOpenPositions(day: LocalDate, zone: ZoneId, positions: List
   before an account existed is not documented. With rows stored, the first window begins
   `rereadDays` before the latest stored report date, so that a row IB reports late or corrects is
   stored again, and `historyStart` counts no more.
-- The last window ends on the day before today in `statementZone`. IB books a day's rows after its
-  close, so today's statement is not complete. That zone also decides which day is today.
+- Requests extend through yesterday in `statementZone`, since today's statement is incomplete.
+  The sync expects each weekday's report by 05:00 Eastern Time the following day, based on
+  [IB's typical publication time](https://www.interactivebrokers.com/support/faq/content/am-only-able-download-monthly-45144711).
+  At the first 1003 on a window ending after the latest due weekday, it tries earlier end dates one
+  at a time, keeping the start of that window. This also applies to a split window before the final
+  planned window. It defers newer dates only if an actually read statement covers the latest due
+  weekday; it reconciles through that statement's end and catches up on later passes.
 - A window is at most `windowDays` report dates, capped at 365 inclusive dates, and never crosses
   a calendar year. When IB cannot generate one (the client
   fails with `RetriesExhausted` and the code 1001), the window is read again as two halves, and a
   half that fails in the same way is halved again, down to a single day. A single day that cannot
   be generated fails the sync.
-- A window of any other failure is not halved: the sync stops with the error. The windows recorded
-  before it stay recorded, and the next run begins again from the latest stored report date.
+- Other failures stop the sync with the error, including an unavailable statement for a historical
+  window or when no successfully read statement covers the most recent weekday whose report is
+  due. A successful response whose statement ends before the latest due weekday is unexpected.
+  Windows already recorded stay recorded, and the next run begins again from the latest stored report
+  date.
 
 A first import that reaches back four years takes about sixty windows of two calls each, so at
 least twelve minutes at the default pace.

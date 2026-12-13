@@ -357,6 +357,204 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
         }
       }
 
+      "a statement not yet available" >> {
+        val sunday = Instant.parse("2026-12-13T15:00:00Z")
+        val friday = LocalDate.of(2026, 12, 11)
+        val saturday = LocalDate.of(2026, 12, 12)
+        val unavailable = FlexError.Permanent(1003, "Statement is not available.")
+        val tail = config.copy(rereadDays = 0, windowDays = 100)
+        val stored = List(storedTrade("1001", "2026-12-10"))
+
+        def throughFriday(request: FlexRequest): IO[String] =
+          if (!request.to.isBefore(saturday)) IO.raiseError(unavailable)
+          else emptyStatement(request)
+
+        "returns Friday's statement when Saturday is unavailable, even without Friday rows" >> {
+          def respond(request: FlexRequest): IO[String] =
+            if (request.to == saturday) IO.raiseError(unavailable) else emptyStatement(request)
+          for {
+            f <- fixture(tail, stored, respond = respond, at = sunday)
+            reported <- f.service.sync
+            rows <- f.storage.storedRows
+          } yield {
+            reported.map(_.day) must beSome(friday)
+            rows.map(_.reportDate) must_== List(LocalDate.of(2026, 12, 10))
+          }
+        }
+
+        "retries the deferred day and records its rows once available" >> {
+          for {
+            available <- Ref.of[IO, Boolean](false)
+            respond = (request: FlexRequest) =>
+              available.get.flatMap { ready =>
+                if (request.to == saturday && !ready) IO.raiseError(unavailable)
+                else if (request.to == saturday)
+                  respondWith(cashElement("2001", "20261212"))(request)
+                else emptyStatement(request)
+              }
+            f <- fixture(tail, stored, respond = respond, at = sunday)
+            first <- f.service.sync
+            _ <- available.set(true)
+            second <- f.service.sync
+            rows <- f.storage.storedRows
+          } yield {
+            first.map(_.day) must beSome(friday)
+            second.map(_.day) must beSome(saturday)
+            rows.map(_.transactionId) must contain(IbkrTransactionId("2001"))
+          }
+        }
+
+        "fails when the expected weekday is unavailable" >> {
+          for {
+            f <- fixture(tail, stored, respond = _ => IO.raiseError(unavailable), at = sunday)
+            result <- f.service.sync.attempt
+          } yield result must beLeft[Throwable](unavailable)
+        }
+
+        "accepts Friday before 05:00 Eastern when Monday is unavailable" >> {
+          for {
+            f <- fixture(
+              tail,
+              stored,
+              respond = throughFriday,
+              at = Instant.parse("2026-12-15T09:59:00Z")
+            )
+            reported <- f.service.sync
+          } yield reported.map(_.day) must beSome(friday)
+        }
+
+        "requires Monday at 05:00 Eastern" >> {
+          for {
+            f <- fixture(
+              tail,
+              stored,
+              respond = throughFriday,
+              at = Instant.parse("2026-12-15T10:00:00Z")
+            )
+            result <- f.service.sync.attempt
+          } yield result must beLeft[Throwable](unavailable)
+        }
+
+        "uses Eastern publication time with a UTC statement zone" >> {
+          for {
+            f <- fixture(
+              tail.copy(statementZone = ZoneId.of("UTC")),
+              stored,
+              respond = throughFriday,
+              at = Instant.parse("2026-12-15T09:59:00Z")
+            )
+            reported <- f.service.sync
+          } yield reported.map(_.day) must beSome(friday)
+        }
+
+        "rejects a direct statement ending before the expected weekday" >> {
+          def stale(request: FlexRequest): IO[String] =
+            IO.pure(statementXml("U1111111", day(request.from), "20261210"))
+          for {
+            f <- fixture(tail, stored, respond = stale, at = sunday)
+            result <- f.service.sync.attempt
+          } yield result must beLeft[Throwable]
+        }
+
+        "fails on an authentication refusal at the tail" >> {
+          val expired = FlexError.Permanent(1012, "Token has expired.")
+          for {
+            f <- fixture(tail, stored, respond = _ => IO.raiseError(expired), at = sunday)
+            result <- f.service.sync.attempt
+          } yield result must beLeft[Throwable](expired)
+        }
+
+        "fails when an earlier window is unavailable" >> {
+          val earlier = config.copy(rereadDays = 0, windowDays = 2)
+          for {
+            f <- fixture(earlier, stored, respond = _ => IO.raiseError(unavailable), at = sunday)
+            result <- f.service.sync.attempt
+          } yield result must beLeft[Throwable](unavailable)
+        }
+
+        "fails when a due half of the final window is unavailable" >> {
+          def respond(request: FlexRequest): IO[String] =
+            if (request.to == saturday) IO.raiseError(generationFailed)
+            else IO.raiseError(unavailable)
+          for {
+            f <- fixture(tail, stored, respond = respond, at = sunday)
+            result <- f.service.sync.attempt
+            windows <- f.windows
+          } yield {
+            result must beLeft[Throwable](unavailable)
+            windows must_== List(
+              window("2026-12-10", "2026-12-12"),
+              window("2026-12-10", "2026-12-11")
+            )
+          }
+        }
+
+        "keeps the previous Friday report when a final Saturday-only window is unavailable" >> {
+          val daily = config.copy(rereadDays = 0, windowDays = 1)
+          def respond(request: FlexRequest): IO[String] =
+            if (request.to == saturday) IO.raiseError(unavailable) else emptyStatement(request)
+          for {
+            f <- fixture(
+              daily,
+              List(storedTrade("1001", "2026-12-11")),
+              respond = respond,
+              at = sunday
+            )
+            reported <- f.service.sync
+          } yield reported.map(_.day) must beSome(friday)
+        }
+
+        "does not read Sunday after an unavailable Saturday" >> {
+          val daily = config.copy(rereadDays = 0, windowDays = 1)
+          for {
+            f <- fixture(
+              daily,
+              List(storedTrade("1001", "2026-12-11")),
+              respond = throughFriday,
+              at = Instant.parse("2026-12-14T15:00:00Z")
+            )
+            reported <- f.service.sync
+            windows <- f.windows
+          } yield {
+            reported.map(_.day) must beSome(friday)
+            windows must not(contain(window("2026-12-13", "2026-12-13")))
+          }
+        }
+
+        "keeps Friday when a bisected weekend window is unavailable" >> {
+          val monday = Instant.parse("2026-12-14T15:00:00Z")
+          val twoDays = config.copy(rereadDays = 0, windowDays = 2)
+          def respond(request: FlexRequest): IO[String] =
+            if (request.from == saturday && request.to != saturday) IO.raiseError(generationFailed)
+            else if (request.from == saturday) IO.raiseError(unavailable)
+            else emptyStatement(request)
+          for {
+            f <- fixture(
+              twoDays,
+              List(storedTrade("1001", "2026-12-10")),
+              respond = respond,
+              at = monday
+            )
+            reported <- f.service.sync
+            windows <- f.windows
+          } yield {
+            reported.map(_.day) must beSome(friday)
+            windows must contain(window("2026-12-12", "2026-12-12"))
+            windows must not(contain(window("2026-12-13", "2026-12-13")))
+          }
+        }
+
+        "fails when the shorter statement ends before the expected weekday" >> {
+          def respond(request: FlexRequest): IO[String] =
+            if (request.to == saturday) IO.raiseError(unavailable)
+            else IO.pure(statementXml("U1111111", day(request.from), "20261210"))
+          for {
+            f <- fixture(tail, stored, respond = respond, at = sunday)
+            result <- f.service.sync.attempt
+          } yield result must beLeft[Throwable]
+        }
+      }
+
       "a window that IB cannot generate" >> {
         // Five days, 4 to 8 November.
         val fiveDays = config.copy(rereadDays = 0, windowDays = 5)

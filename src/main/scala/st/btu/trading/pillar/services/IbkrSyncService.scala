@@ -5,14 +5,20 @@ import st.btu.trading.pillar.models.ibkr.IbkrOpenPositions
 /** Brings the stored statement rows of one IB account up to date. */
 trait IbkrSyncService[F[_]] {
 
-  /** Reads the account's statements from the day the configuration says up to the day before today,
-    * window by window, and records each window's rows with their translations, and the instruments
-    * its statement describes, before it reads the next.
+  /** Reads the account's available statements through the day before today in the statement zone,
+    * window by window in date order. It records each statement's rows with their translations and
+    * the instruments it describes before reading the next.
     *
     * With no row stored, the first window starts on `IbkrSyncConfig.historyStart`, but never before
     * the earliest date IB keeps (`IbkrSyncConfig.earliestHistory`); with rows stored, it starts the
     * configured number of days before the latest stored report date. A window that IB cannot
     * generate is read again as two halves, down to a single day.
+    *
+    * At the first unavailable window ending after the latest due weekday, including a split window
+    * before the final planned window, the sync tries earlier end dates. A weekday's report is due
+    * at 05:00 Eastern Time the following day, independently of the statement zone. The sync defers
+    * newer dates only if an actual statement covers the latest due weekday; later passes catch up.
+    * A successful response whose statement ends before that weekday is unexpected.
     *
     * A window that has corporate action rows interprets them together with the corporate action
     * legs stored earlier, and records those again with its own, so that a leg stored earlier takes

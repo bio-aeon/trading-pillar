@@ -1,5 +1,6 @@
 package st.btu.trading.pillar.services
 
+import cats.data.EitherT
 import cats.effect.{Clock, Ref, Sync}
 import cats.syntax.applicativeError.*
 import cats.syntax.either.*
@@ -18,7 +19,7 @@ import st.btu.trading.pillar.storages.{BrokerInstrumentStorage, IbkrStatementSto
 import tofu.logging.{Logging, Logs}
 import tofu.syntax.logging.*
 
-import java.time.LocalDate
+import java.time.{Clock as _, *}
 import java.time.temporal.ChronoUnit
 
 final class IbkrSyncServiceImpl[F[_]: Logging] private (
@@ -35,14 +36,18 @@ final class IbkrSyncServiceImpl[F[_]: Logging] private (
 
   def sync: F[Option[IbkrOpenPositions]] =
     for {
-      today <- clock.realTimeInstant.map(LocalDate.ofInstant(_, config.statementZone))
+      now <- UtcClock.nowUtc[F]
+      today = now.withZoneSameInstant(config.statementZone).toLocalDate
       latest <- statements.latestReportDate(account.accountId)
       from = latest.fold(firstDay(today))(_.minusDays(config.rereadDays.toLong))
       to = today.minusDays(1)
       windows = windowsBetween(from, to, config.windowDays)
+      expectedThrough = latestExpectedReportDate(now, to)
+      (history, recent) = windows.span(_.to.isBefore(expectedThrough))
       _ <- info"Syncing the statements of Flex query ${account.queryId} for $from to $to"
-      reported <- windows.traverse(syncWindow)
-    } yield reported.lastOption
+      earlier <- history.traverse(syncWindow)
+      reported <- syncRecentWindows(recent, expectedThrough, earlier.lastOption)
+    } yield reported
 
   // The configured start of the history, or the earliest day IB keeps when none is set or the one
   // set is before it.
@@ -61,16 +66,83 @@ final class IbkrSyncServiceImpl[F[_]: Logging] private (
       _ <- announce(translation.notices)
     } yield ()
 
-  // Reads `window`. One that IB cannot generate is read as two halves, down to a single day, whose
-  // failure is final. Gives the open positions of the statement that ends the window.
-  private def syncWindow(window: Window): F[IbkrOpenPositions] =
-    readWindow(window).recoverWith {
-      case error @ FlexError.RetriesExhausted(FlexError.StatementNotGenerated, _, _) =>
-        window.halves.fold(F.raiseError[IbkrOpenPositions](error)) { case (first, second) =>
-          warn"IB could not generate the statement for ${window.from} to ${window.to}, reading halves" >>
-            syncWindow(first) >> syncWindow(second)
+  private def syncRecentWindows(
+    windows: List[Window],
+    expectedThrough: LocalDate,
+    earlier: Option[IbkrOpenPositions]
+  ): F[Option[IbkrOpenPositions]] =
+    windows match {
+      case Nil => earlier.traverse(requireReportThrough(_, expectedThrough))
+      case window :: later =>
+        syncWindow(window, Some(expectedThrough)).value.flatMap {
+          case Right(reported) if reported.day.isBefore(window.to) =>
+            requireReportThrough(reported, expectedThrough).map(_.some)
+          case Right(reported) =>
+            syncRecentWindows(later, expectedThrough, reported.some)
+          case Left(unavailable) =>
+            syncEarlierEnd(window, expectedThrough, earlier, unavailable).map(_.some)
         }
     }
+
+  private def requireReportThrough(
+    reported: IbkrOpenPositions,
+    expectedThrough: LocalDate
+  ): F[IbkrOpenPositions] =
+    if (reported.day.isBefore(expectedThrough))
+      F.raiseError(
+        FlexError.UnexpectedResponse(
+          s"IB's statement ended on ${reported.day} and a statement through $expectedThrough is due"
+        )
+      )
+    else F.pure(reported)
+
+  private def syncEarlierEnd(
+    window: Window,
+    expectedThrough: LocalDate,
+    earlier: Option[IbkrOpenPositions],
+    unavailable: FlexError.Permanent
+  ): F[IbkrOpenPositions] = {
+    val deferAfter = Some(expectedThrough)
+    def through(end: LocalDate): F[IbkrOpenPositions] =
+      if (end.isBefore(window.from)) earlier.liftTo[F](unavailable)
+      else
+        syncWindow(window.copy(to = end), deferAfter).value.flatMap {
+          case Right(reported) => F.pure(reported)
+          case Left(_) => through(end.minusDays(1))
+        }
+
+    through(window.to.minusDays(1))
+      .flatMap(requireReportThrough(_, expectedThrough))
+      .flatTap { reported =>
+        info"IB has statements through ${reported.day} and will revisit newer dates on later syncs"
+      }
+  }
+
+  private def syncWindow(window: Window): F[IbkrOpenPositions] =
+    syncWindow(window, None).value.flatMap(_.liftTo[F])
+
+  // A pending first half stops the read: moving on to the second would leave a gap.
+  private def syncWindow(
+    window: Window,
+    deferAfter: Option[LocalDate]
+  ): EitherT[F, FlexError.Permanent, IbkrOpenPositions] =
+    EitherT(readWindow(window).map(_.asRight[FlexError.Permanent]).recoverWith {
+      case error @ FlexError.RetriesExhausted(FlexError.StatementNotGenerated, _, _) =>
+        window.halves.fold(F.raiseError[Either[FlexError.Permanent, IbkrOpenPositions]](error)) {
+          case (first, second) =>
+            warn"IB could not generate the statement for ${window.from} to ${window.to}, reading halves" >>
+              syncWindow(first, deferAfter).flatMap { reported =>
+                val truncated = deferAfter.exists { expectedThrough =>
+                  !first.to.isBefore(expectedThrough) && reported.day.isBefore(first.to)
+                }
+                if (truncated) EitherT.rightT[F, FlexError.Permanent](reported)
+                else syncWindow(second, deferAfter)
+              }.value
+        }
+      case unavailable @ FlexError.Permanent(FlexError.StatementUnavailable, _)
+          if deferAfter.exists(window.to.isAfter) =>
+        F.pure(unavailable.asLeft[IbkrOpenPositions])
+    })
 
   private def readWindow(window: Window): F[IbkrOpenPositions] =
     for {
@@ -177,7 +249,26 @@ object IbkrSyncServiceImpl {
 
   private val MaxStatementDays = 365
 
+  private val DailyStatementPublicationZone = ZoneId.of("America/New_York")
+  private val DailyStatementPublicationTime = LocalTime.of(5, 0)
+
   private val CorporateActionsAlert = "ibkr-corporate-actions"
+
+  private def latestExpectedReportDate(now: ZonedDateTime, through: LocalDate): LocalDate = {
+    val eastern = now.withZoneSameInstant(DailyStatementPublicationZone)
+    val yesterday = eastern.toLocalDate.minusDays(1)
+    val published =
+      if (eastern.toLocalTime.isBefore(DailyStatementPublicationTime)) yesterday.minusDays(1)
+      else yesterday
+    val requested = if (published.isBefore(through)) published else through
+    requested.getDayOfWeek match {
+      case DayOfWeek.SATURDAY => requested.minusDays(1)
+      case DayOfWeek.SUNDAY => requested.minusDays(2)
+      case DayOfWeek.MONDAY | DayOfWeek.TUESDAY | DayOfWeek.WEDNESDAY | DayOfWeek.THURSDAY |
+          DayOfWeek.FRIDAY =>
+        requested
+    }
+  }
 
   // The rows a window with corporate action legs reads besides its own.
   private final case class EarlierActions(
