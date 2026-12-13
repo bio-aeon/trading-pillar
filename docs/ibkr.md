@@ -486,7 +486,7 @@ of the two:
 | Listing exchange at IB | Yahoo suffix |
 |---|---|
 | `NYSE`, `NASDAQ`, `ARCA`, `AMEX`, `BATS`, `IEX` | none |
-| `LSE` | `.L` |
+| `LSE`, `LSEETF` | `.L` |
 | `IBIS`, `IBIS2` (Xetra) | `.DE` |
 | `SBF` (Euronext Paris) | `.PA` |
 | `AEB` (Euronext Amsterdam) | `.AS` |

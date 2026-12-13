@@ -15,6 +15,11 @@ class IbkrYahooSymbolsSpec extends Specification {
         yahooSymbol("VOD", "LSE") must beSome("VOD.L")
       }
 
+      "adds the London suffix for ETF listings" >> {
+        yahooSymbol("VUAA", "LSEETF") must beSome("VUAA.L")
+        yahooSymbol("CNDX", "LSEETF") must beSome("CNDX.L")
+      }
+
       "adds nothing for a US exchange" >> {
         yahooSymbol("AAPL", "NASDAQ") must beSome("AAPL")
       }

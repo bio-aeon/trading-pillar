@@ -7,6 +7,7 @@ import st.btu.trading.pillar.models.market.{ClassCode, Ticker, YahooSymbol}
 private[services] object IbkrYahooSymbols {
 
   private val NoSuffix = ""
+  private val LondonSuffix = ".L"
 
   // Yahoo's suffix by IB's listing exchange. IBIS and IBIS2 are Xetra, SBF is Euronext Paris, AEB is
   // Euronext Amsterdam, EBS is the SIX Swiss Exchange and TSE is Toronto.
@@ -17,7 +18,8 @@ private[services] object IbkrYahooSymbols {
     "AMEX" -> NoSuffix,
     "BATS" -> NoSuffix,
     "IEX" -> NoSuffix,
-    "LSE" -> ".L",
+    "LSE" -> LondonSuffix,
+    "LSEETF" -> LondonSuffix,
     "IBIS" -> ".DE",
     "IBIS2" -> ".DE",
     "SBF" -> ".PA",
