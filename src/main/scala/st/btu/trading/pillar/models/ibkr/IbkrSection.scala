@@ -2,7 +2,7 @@ package st.btu.trading.pillar.models.ibkr
 
 import enumeratum.values.{StringEnum, StringEnumEntry}
 
-/** The part of an Activity Flex Query statement a row comes from. `value` is the string a consumer
+/** The Activity Flex Query category a row is stored under. `value` is the string a consumer
   * persists.
   */
 sealed abstract class IbkrSection(val value: String) extends StringEnumEntry
@@ -12,7 +12,7 @@ object IbkrSection extends StringEnum[IbkrSection] {
   /** A trade at the execution level: a fill of an order, or one leg of a currency conversion. */
   case object Trade extends IbkrSection("trade")
 
-  /** A cash transaction at the detail level: a deposit, a dividend, a fee, interest or a tax. */
+  /** A detail cash transaction or a separately booked charge from Transaction Fees. */
   case object CashTransaction extends IbkrSection("cash_transaction")
 
   /** A transfer of a position into or out of the account. */

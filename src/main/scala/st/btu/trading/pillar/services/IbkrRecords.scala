@@ -20,6 +20,8 @@ private[services] object IbkrRecords {
     *   the ids of the trades that cancelling rows name, which [[IbkrRowTranslation]] cancels
     * @param parents
     *   rows to look for the parents of spin-offs among, besides `rows` themselves
+    * @param feeCounterparts
+    *   earlier rows to check for conflicting fee IDs without translating them again
     * @return
     *   the records, with those of the corporate action legs after the others, or the reason a row
     *   cannot be translated
@@ -28,14 +30,15 @@ private[services] object IbkrRecords {
     rows: List[IbkrStatementRow],
     canceled: Set[IbkrTransactionId],
     parents: Iterable[IbkrStatementRow],
-    zone: ZoneId
-  ): Either[IbkrStatementError, Result] = {
-    val (legs, translated) = rows.partitionMap(routed(_, canceled, zone))
+    zone: ZoneId,
+    feeCounterparts: List[IbkrStatementRow] = Nil
+  ): Either[IbkrStatementError, Result] =
     for {
+      _ <- IbkrTransactionFees.checkOverlaps((rows ++ feeCounterparts).map(_.reported))
+      (legs, translated) = rows.partitionMap(routed(_, canceled, zone))
       records <- translated.sequence
       interpreted <- IbkrCorporateActions.interpret(legs, parents ++ rows, zone)
     } yield Result(records ++ interpreted.records, interpreted.notices)
-  }
 
   // A corporate action leg, which is read with the other legs of its action, or the record its
   // section's translation gives a row of any other section.

@@ -180,10 +180,34 @@ final class IbkrSyncServiceImpl[F[_]: Logging] private (
         if (absent.isEmpty) F.pure(Vector.empty[IbkrStatementRow])
         else statements.rowsByTransactionIds(account.accountId, IbkrSection.Trade, absent)
       actions <- earlierActions(rows)
-      translation <- translated(rows ++ originals ++ actions.legs, canceled, actions.parents)
+      toRecord = rows ++ originals ++ actions.legs
+      counterparts <- earlierFeeCounterparts(toRecord)
+      translation <- translated(toRecord, canceled, actions.parents, counterparts)
       _ <- recordAll(translation.records)
       _ <- announce(translation.notices)
     } yield ()
+  }
+
+  private def earlierFeeCounterparts(rows: List[IbkrStatementRow]): F[List[IbkrStatementRow]] = {
+    val reported = rows.map(_.reported)
+    val feeIds = reported.flatMap(IbkrTransactionFees.feeId).toSet
+    val cashIds = feeIds ++ reported.iterator
+      .flatMap(IbkrTransactionFees.otherIds)
+      .map(IbkrTransactionFees.storageId)
+      .toSet
+    for {
+      cash <-
+        if (cashIds.isEmpty) F.pure(Vector.empty[IbkrStatementRow])
+        else
+          statements.rowsByTransactionIds(account.accountId, IbkrSection.CashTransaction, cashIds)
+      trades <-
+        if (feeIds.isEmpty) F.pure(Vector.empty[IbkrStatementRow])
+        else
+          // The execution's tradeID is in its raw attributes, separate from the storage ID.
+          statements
+            .rowsOfSection(account.accountId, IbkrSection.Trade)
+            .map(_.filter(row => IbkrTransactionFees.otherIds(row.reported).exists(feeIds)))
+    } yield (cash ++ trades).toList
   }
 
   // What a window with corporate action legs needs besides its own rows: the legs stored earlier,
@@ -207,9 +231,10 @@ final class IbkrSyncServiceImpl[F[_]: Logging] private (
   private def translated(
     rows: List[IbkrStatementRow],
     canceled: Set[IbkrTransactionId],
-    parents: List[IbkrStatementRow]
+    parents: List[IbkrStatementRow],
+    feeCounterparts: List[IbkrStatementRow] = Nil
   ): F[IbkrRecords.Result] =
-    IbkrRecords.of(rows, canceled, parents, config.statementZone).liftTo[F]
+    IbkrRecords.of(rows, canceled, parents, config.statementZone, feeCounterparts).liftTo[F]
 
   private def recordAll(records: List[IbkrRowRecord]): F[Unit] =
     records.grouped(RecordBatchSize).toList.traverse_(statements.record)

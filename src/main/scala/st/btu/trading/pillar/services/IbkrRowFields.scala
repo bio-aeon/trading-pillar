@@ -48,13 +48,22 @@ private[services] final class IbkrRowFields(row: IbkrStatementRow) {
 
   def occurredAt(zone: ZoneId): Either[IbkrStatementError, Instant] =
     OccurrenceAttributes.flatMap(name => text(name).map(name -> _)).headOption match {
-      case Some((name, value)) =>
-        IbkrAttributes
-          .dateTime(value)
-          .toRight(IbkrStatementError.InvalidAttribute(row.section, id, name, value))
-          .map(_.atZone(zone).toInstant)
+      case Some((name, value)) => parseOccurrence(zone, name, value)
       case None => Right(row.reportDate.atStartOfDay(zone).toInstant)
     }
+
+  def occurredAt(zone: ZoneId, attribute: String): Either[IbkrStatementError, Instant] =
+    required(attribute).flatMap(parseOccurrence(zone, attribute, _))
+
+  private def parseOccurrence(
+    zone: ZoneId,
+    attribute: String,
+    text: String
+  ): Either[IbkrStatementError, Instant] =
+    IbkrAttributes
+      .dateTime(text)
+      .toRight(IbkrStatementError.InvalidAttribute(row.section, id, attribute, text))
+      .map(_.atZone(zone).toInstant)
 }
 
 private[services] object IbkrRowFields {

@@ -218,6 +218,113 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
   "IbkrSyncServiceImpl" >> {
     "sync" >> {
 
+      "transaction taxes" >> {
+        val feeConfig = config.copy(historyStart = Some(LocalDate.of(2026, 11, 1)))
+        val charge = element(
+          "TransactionTax",
+          "tradeId" -> "9101",
+          "reportDate" -> "20261106",
+          "date" -> "20261105;123000",
+          "taxDescription" -> "French Daily Trade Charge Tax",
+          "taxAmount" -> "-2.50",
+          "currency" -> "EUR",
+          "levelOfDetail" -> "SUMMARY"
+        )
+
+        def rejectsCollision(first: String, second: String) = for {
+          current <- Ref.of[IO, String](first)
+          f <- fixture(
+            feeConfig,
+            respond = request => current.get.flatMap(body => respondWith(body)(request))
+          )
+          _ <- f.service.sync
+          beforeRows <- f.storage.storedRows
+          before <- f.shared
+          _ <- current.set(second)
+          failure <- f.service.sync.attempt
+          afterRows <- f.storage.storedRows
+          after <- f.shared
+        } yield {
+          failure must beLeft[Throwable](
+            IbkrStatementError
+              .Malformed("transaction tax 9101 shares an ID with a trade or cash transaction")
+          )
+          beforeRows.size must_== 1
+          before.size must_== 1
+          afterRows must_== beforeRows
+          after must_== before
+        }
+
+        "retain a cash-only fee through repeated sync and rebuilding" >> {
+          for {
+            f <- fixture(
+              feeConfig,
+              respond = respondWith(s"<TransactionTaxes>$charge</TransactionTaxes>")
+            )
+            _ <- f.service.sync
+            _ <- f.service.sync
+            _ <- f.service.rebuildTranslations
+            rows <- f.storage.storedRows
+            shared <- f.shared
+          } yield {
+            rows.map(row => (row.section, row.transactionId)) must_==
+              List((IbkrSection.CashTransaction, IbkrTransactionId("transaction-tax:9101")))
+            shared must beLike[Vector[AccountOperation]] { case Vector(op) =>
+              op.ref must_== OperationRef("cash_transaction/transaction-tax:9101")
+              op.kind must_== OperationKind.Fee
+              op.state must_== OperationState.Executed
+              op.occurredAt must_== Instant.parse("2026-11-05T17:30:00Z")
+              op.instrument must beNone
+              op.quantity must_== BigDecimal(0)
+              op.price must beNone
+              op.amount must_== BigDecimal("-2.50")
+              op.currency must_== Currency("EUR")
+              op.brokerType must_== BrokerOperationType("French Daily Trade Charge Tax")
+            }
+          }
+        }
+
+        "retain the positive amount of a credited charge" >> {
+          val credit = element(
+            "TransactionTax",
+            "tradeId" -> "9102",
+            "reportDate" -> "20261106",
+            "date" -> "20261105;123000",
+            "taxDescription" -> "French Daily Trade Charge Tax",
+            "taxAmount" -> "1.25",
+            "currency" -> "EUR"
+          )
+          for {
+            f <- fixture(
+              feeConfig,
+              respond = respondWith(s"<TransactionTaxes>$credit</TransactionTaxes>")
+            )
+            _ <- f.service.sync
+            shared <- f.shared
+          } yield shared.map(op => (op.ref, op.kind, op.amount)) must_== Vector(
+            (
+              OperationRef("cash_transaction/transaction-tax:9102"),
+              OperationKind.Fee,
+              BigDecimal("1.25")
+            )
+          )
+        }
+
+        "reject a cash transaction sharing the id of a stored charge" >> {
+          rejectsCollision(charge, cashElement("9101"))
+        }
+
+        "reject a charge sharing the id of a stored cash transaction" >> {
+          rejectsCollision(cashElement("9101"), charge)
+        }
+
+        "reject a charge sharing the execution id of a stored trade" >> {
+          val execution = tradeElement("1001", "20261105", "tradeID" -> "9101")
+
+          rejectsCollision(execution, charge)
+        }
+      }
+
       "the statements asked for" >> {
         "keep consecutive dates on their own side of the new year" >> {
           for {
@@ -1252,6 +1359,16 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
     }
 
     "rebuildTranslations" >> {
+      val tax = storedRow(
+        IbkrSection.CashTransaction,
+        "transaction-tax:9103",
+        "2026-11-06",
+        "tradeId" -> "9103",
+        "taxDescription" -> "French Daily Trade Charge Tax",
+        "taxAmount" -> "-2.50",
+        "currency" -> "EUR",
+        "date" -> "20261105;123000"
+      )
       val deposit = storedRow(
         IbkrSection.CashTransaction,
         "2001",
@@ -1261,6 +1378,46 @@ class IbkrSyncServiceImplSpec extends Specification with CatsEffect {
         "currency" -> "USD",
         "dateTime" -> "20261105;100000"
       )
+
+      "rejects a stored charge without its transaction date" >> {
+        val noDate = tax.copy(attributes = tax.attributes - "date")
+        for {
+          f <- fixture(stored = List(noDate))
+          failure <- f.service.rebuildTranslations.attempt
+          shared <- f.shared
+        } yield {
+          failure must beLeft[Throwable](
+            IbkrStatementError.MissingAttribute(
+              IbkrSection.CashTransaction,
+              Some(IbkrTransactionId("transaction-tax:9103")),
+              "date"
+            )
+          )
+          shared must beEmpty
+        }
+      }
+
+      "rejects a stored charge and cash transaction sharing an id" >> {
+        val cash = storedRow(
+          IbkrSection.CashTransaction,
+          "9103",
+          "2026-11-05",
+          "type" -> "Dividends",
+          "amount" -> "12.50",
+          "currency" -> "USD"
+        )
+        for {
+          f <- fixture(stored = List(tax, cash))
+          failure <- f.service.rebuildTranslations.attempt
+          shared <- f.shared
+        } yield {
+          failure must beLeft[Throwable](
+            IbkrStatementError
+              .Malformed("transaction tax 9103 shares an ID with a trade or cash transaction")
+          )
+          shared must beEmpty
+        }
+      }
 
       "records the translation of every row stored for the account" >> {
         val trade = storedTrade("1001", "2026-11-05")

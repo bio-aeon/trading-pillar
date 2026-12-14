@@ -200,6 +200,91 @@ class IbkrStatementParserSpec extends Specification {
         }
       }
 
+      "transaction taxes" >> {
+        val charge =
+          """<TransactionTax tradeId="9101" reportDate="20260110" date="20260109;123000"
+            |  taxDescription="French Daily Trade Charge Tax"
+            |  taxAmount="-2.50" currency="EUR" levelOfDetail="SUMMARY"/>""".stripMargin
+
+        "keep a French daily trade charge with its original attributes" >> {
+          rowsOf(s"<TransactionTaxes>$charge</TransactionTaxes>") must beLike[
+            List[IbkrReportedRow]
+          ] { case List(row) =>
+            row.section must_== IbkrSection.CashTransaction
+            row.transactionId must_== IbkrTransactionId("transaction-tax:9101")
+            row.reportDate must_== LocalDate.of(2026, 1, 10)
+            row.attributes must_== Map(
+              "tradeId" -> "9101",
+              "reportDate" -> "20260110",
+              "date" -> "20260109;123000",
+              "taxDescription" -> "French Daily Trade Charge Tax",
+              "taxAmount" -> "-2.50",
+              "currency" -> "EUR",
+              "levelOfDetail" -> "SUMMARY"
+            )
+          }
+        }
+
+        "leave out unrelated taxes, tax details and funds lines" >> {
+          val body = s"""<TransactionTaxes>
+            |$charge
+            |${charge.replace("French Daily Trade Charge Tax", "Other tax")}
+            |${charge.replace("TransactionTax ", "TransactionTaxDetail ")}
+            |${charge.replace("SUMMARY", "DETAIL")}
+            |</TransactionTaxes>
+            |<StmtFunds><StatementOfFundsLine activityCode="TTAX" activityDescription="French Daily Trade Charge Tax"/></StmtFunds>""".stripMargin
+
+          ids(rowsOf(body)) must_== List(
+            (IbkrSection.CashTransaction, IbkrTransactionId("transaction-tax:9101"))
+          )
+        }
+
+        "keep a charge with no level and collapse equivalent rows" >> {
+          val same = charge.replace("-2.50", "-2.500").replace("levelOfDetail=\"SUMMARY\"", "")
+
+          ids(rowsOf(s"<TransactionTaxes>$same</TransactionTaxes>")) must_==
+            List((IbkrSection.CashTransaction, IbkrTransactionId("transaction-tax:9101")))
+          ids(rowsOf(s"<TransactionTaxes>$charge$same</TransactionTaxes>")) must_==
+            List((IbkrSection.CashTransaction, IbkrTransactionId("transaction-tax:9101")))
+        }
+
+        "reject duplicate charges with a different amount, currency or date" >> {
+          val conflicting = List(
+            charge.replace("-2.50", "2.50"),
+            charge.replace("EUR", "USD"),
+            charge.replace("20260109;123000", "20260109;123001")
+          )
+
+          conflicting.map { row =>
+            statementOf(s"<TransactionTaxes>$charge$row</TransactionTaxes>").isLeft
+          } must_== List(true, true, true)
+        }
+
+        "reject a charge id shared by a cash transaction or trade" >> {
+          val colliding = List(
+            """<CashTransaction transactionID="9101" reportDate="20260110" levelOfDetail="DETAIL"/>""",
+            """<Trade transactionID="9101" reportDate="20260110" levelOfDetail="EXECUTION"/>""",
+            """<Trade transactionID="1001" tradeID="9101" reportDate="20260110" levelOfDetail="EXECUTION"/>"""
+          )
+
+          colliding
+            .flatMap(row => List(s"$charge$row", s"$row$charge"))
+            .map(body => statementOf(body).isLeft) must_== List(true, true, true, true, true, true)
+        }
+
+        "reject a charge without its trade id or report date" >> {
+          val incomplete = List(
+            charge.replace("tradeId=\"9101\"", "tradeID=\"9101\""),
+            charge.replace("reportDate=\"20260110\"", "")
+          )
+
+          incomplete.map(row =>
+            statementOf(s"<TransactionTaxes>$row</TransactionTaxes>").isLeft
+          ) must_==
+            List(true, true)
+        }
+      }
+
       "transfers" >> {
         "keeps a transfer" >> {
           val body =

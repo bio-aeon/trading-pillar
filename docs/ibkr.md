@@ -45,6 +45,10 @@ the ones listed under ["Fields the library reads"](#fields-the-library-reads). A
 attribute that the translation needs makes the sync fail with a message naming the row and the
 attribute, so that a field left out of the query is found at once.
 
+For separately booked French daily transaction taxes, include **Transaction Fees** at the Detail
+level. IB reports the daily charge as a summary row even in a Detail query. Select its identifier,
+dates, currency, tax amount, description and level of detail. [IBKR Transaction Fees guide](https://www.ibkrguides.com/reportingreference/reportguide/transactionfees_afq.htm)
+
 Open Positions is not stored: the reconciliation compares it with the positions the translated
 rows leave. Choose the summary level, which has a row for each contract. A query without the
 section reports no positions, so the reconciliation raises every position the account holds as a
@@ -81,6 +85,7 @@ One token reads every account of one IB login. Each account needs the id of its 
 |---|---|---|
 | Trades | `transactionID`, `reportDate`, `assetCategory`, `currency`, `quantity`, `proceeds`, and `conid` of a stock trade | `levelOfDetail`, `dateTime`, `buySell`, `tradePrice`, `ibCommission`, `ibCommissionCurrency`, `taxes`, `transactionType`, `origTransactionID`, `notes`, `symbol` (a currency pair), `conid` (any other trade), `isin`, and for the instrument `listingExchange` and `description` |
 | Cash Transactions | `transactionID`, `reportDate`, `type`, `amount`, `currency` | `levelOfDetail`, `dateTime`, `conid`, `isin` |
+| Transaction Fees | `taxDescription` to identify a French daily charge, then `tradeId`, `reportDate`, `date`, `taxAmount`, `currency` | `levelOfDetail` |
 | Transfers | `transactionID`, `reportDate`, `currency`, and `assetCategory`, `quantity` and `conid` of a stock transfer | `dateTime` (or `date`), `type`, `direction`, `transferPrice`, `cashTransfer`, `conid`, `isin` |
 | Corporate Actions | `transactionID`, `reportDate`, `currency`, and `conid` of a leg that has a `quantity` | `levelOfDetail`, `dateTime`, `actionID`, `type`, `code`, `quantity`, `proceeds`, `value`, `description`, `isin`, `conid` |
 | Financial Instrument Information | `conid`, `symbol` | `assetCategory`, `listingExchange`, `description`, `isin`, `currency` |
@@ -181,6 +186,7 @@ external entities switched off. It keeps:
 |---|---|
 | `Trade` | its `levelOfDetail` is `EXECUTION` or it names none. A row with no `transactionID` fails the parse |
 | `CashTransaction` | its `levelOfDetail` is `DETAIL` or it names none, and it has a `transactionID` |
+| `TransactionTax` | its `taxDescription` is French Daily Trade Charge Tax, and its `levelOfDetail` is `SUMMARY` or it names none. A qualifying row needs a `tradeId` |
 | `Transfer` | it has a `transactionID`, without which the parse fails |
 | `CorporateAction` | its `levelOfDetail` is `DETAIL` or it names none, and it has a `transactionID` |
 | `SecurityInfo` | it has a `conid` and a `symbol` |
@@ -199,12 +205,19 @@ An attribute value of `""`, `-`, `--` or `N/A` stands for no value. Dates are `y
 `yyyyMMdd;HHmmss` or a date alone, which stands for the start of that day, and a number may contain
 thousands separators.
 
-A statement or a row that cannot be used fails with an `IbkrStatementError`: `Malformed` for text
-that is not a query response, `MissingAttribute` and `InvalidAttribute` for a row that lacks an
-attribute the library needs or holds a value of the wrong form (both name the section, the
-transaction id and the attribute), and `AccountNotInStatement` for a response with no statement of
-the configured account. The message of `AccountNotInStatement` names no IB account: a sync that
-fails sends its message to the logs and the system alerts.
+A daily charge becomes a cash-only `fee` on its `date` in the statement zone, with its signed
+`taxAmount` and currency. Its raw attributes retain the instrument information. The key
+`cash_transaction/transaction-tax:<tradeId>` keeps it distinct from ordinary Cash Transactions
+and lets repeated windows update one cash event. Equivalent rows with the same tax ID collapse
+within a statement. Conflicting tax rows or a tax ID shared by an execution or a cash transaction
+fail the parse. Sync also checks the rows already stored for the account, and rebuilding checks all
+stored rows for the same conflict.
+
+`Malformed` covers an invalid Flex response, a statement missing required information or
+conflicting rows. `MissingAttribute` and `InvalidAttribute` identify the section, transaction ID
+and attribute when a row lacks a required field or its value has the wrong form. The sync raises
+`AccountNotInStatement` when the response omits the configured account. The message omits the IB
+account ID from logs and system alerts.
 
 ## The sync
 

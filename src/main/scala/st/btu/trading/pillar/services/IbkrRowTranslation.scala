@@ -94,7 +94,8 @@ private[services] object IbkrRowTranslation {
     row: IbkrStatementRow,
     zone: ZoneId
   ): Either[IbkrStatementError, List[AccountOperation]] =
-    contextOf(row, zone, OperationState.Executed).flatMap(cashTransactionOperations)
+    if (IbkrTransactionFees.feeId(row.reported).isDefined) bookedFee(row, zone)
+    else contextOf(row, zone, OperationState.Executed).flatMap(cashTransactionOperations)
 
   /** The operations of `row`, a transfer, or the reason it cannot be translated. */
   def transfer(
@@ -337,6 +338,20 @@ private[services] object IbkrRowTranslation {
         cashType
       )
     )
+  }
+
+  private def bookedFee(
+    row: IbkrStatementRow,
+    zone: ZoneId
+  ): Translation[List[AccountOperation]] = {
+    val fields = new IbkrRowFields(row)
+    for {
+      description <- fields.required(Name.TaxDescription)
+      occurredAt <- fields.occurredAt(zone, Name.Date)
+      amount <- fields.requiredDecimal(Name.TaxAmount)
+      currency <- fields.currency(Name.Currency)
+      context = Context(row, fields, occurredAt, OperationState.Executed)
+    } yield List(context.cash(row.ref, OperationKind.Fee, None, amount, currency, description))
   }
 
   private def cashKindOf(cashType: String, amount: BigDecimal): OperationKind = {

@@ -5,8 +5,7 @@ sealed abstract class IbkrStatementError(message: String) extends Exception(mess
 
 object IbkrStatementError {
 
-  /** The text is not an Activity Flex Query response in XML, or a statement in it lacks what every
-    * statement carries.
+  /** The response is malformed, a statement lacks required information, or its rows conflict.
     */
   final case class Malformed(detail: String)
       extends IbkrStatementError(s"Malformed Flex statement: $detail")

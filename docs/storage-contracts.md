@@ -111,9 +111,10 @@ below), and `record` stores both:
   500 rows per call.
 
 `attributes` holds every attribute of the row's XML element, each name with its value exactly as IB
-sent it; a placeholder such as `-` or `N/A` is kept. The sync reads the rows back to translate them
-again: `rows` each time the process starts, to record every stored row again with its translation,
-and `rowsByTransactionIds` when a row that cancels a trade arrives for a trade stored earlier. A
+sent it; a placeholder such as `-` or `N/A` is kept. A French daily charge from Transaction Fees
+uses the `cash_transaction` section with its broker ID prefixed by `transaction-tax:`. The raw
+`tradeId` stays as IB sent it. The sync reads `rows` at startup to record each stored row with
+its translation, and `rowsByTransactionIds` when IB cancels a trade stored earlier. A
 window with corporate action rows reads `rowsOfSection` for the corporate action legs stored
 earlier, and `rowsByIsin` for the stored rows of any section whose `isin` attribute is exactly one
 of the ISINs those legs' descriptions name, which is where the parents of spin-offs are found: a

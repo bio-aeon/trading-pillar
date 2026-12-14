@@ -18,6 +18,7 @@ import scala.annotation.tailrec
   *     and asset summaries, which are other elements and are left out;
   *   - the cash transactions and the corporate actions at the detail level; a summary row repeats a
   *     detail row and has no transaction id;
+  *   - separately booked French daily transaction taxes from Transaction Fees;
   *   - the transfers;
   *   - the instruments of the Financial Instrument Information section;
   *   - the open positions at the summary level, or naming no level, which are not rows to store but
@@ -32,7 +33,6 @@ object IbkrStatementParser {
   private val StatementElement = "FlexStatement"
   private val SecurityElement = "SecurityInfo"
   private val OpenPositionElement = "OpenPosition"
-
   private val AccountAttribute = "accountId"
   private val FromDateAttribute = "fromDate"
   private val ToDateAttribute = "toDate"
@@ -49,27 +49,49 @@ object IbkrStatementParser {
     case Skip, Fail
   }
 
+  private enum RowIdentity(val attribute: String) {
+    case Transaction extends RowIdentity(Name.TransactionId)
+    case TransactionFee extends RowIdentity(Name.TaxId)
+
+    def accepts(attributes: Map[String, String]): Boolean = this match {
+      case Transaction => true
+      case TransactionFee => IbkrTransactionFees.accepts(attributes)
+    }
+
+    def storedId(raw: String): IbkrTransactionId = this match {
+      case Transaction => IbkrTransactionId(raw)
+      case TransactionFee => IbkrTransactionFees.storageId(IbkrTransactionId(raw))
+    }
+  }
+
   // Which rows of an element are kept: only those at `level` when the row names one, and those
   // with a transaction id.
   private final case class RowRule(
     section: IbkrSection,
     level: Option[String],
-    withoutId: WithoutId
+    withoutId: WithoutId,
+    identity: RowIdentity = RowIdentity.Transaction
   )
 
   private val RowRules: Map[String, RowRule] = Map(
     "Trade" -> RowRule(IbkrSection.Trade, Some(ExecutionLevel), WithoutId.Fail),
     "CashTransaction" -> RowRule(IbkrSection.CashTransaction, Some(DetailLevel), WithoutId.Skip),
     "Transfer" -> RowRule(IbkrSection.Transfer, None, WithoutId.Fail),
-    "CorporateAction" -> RowRule(IbkrSection.CorporateAction, Some(DetailLevel), WithoutId.Skip)
+    "CorporateAction" -> RowRule(IbkrSection.CorporateAction, Some(DetailLevel), WithoutId.Skip),
+    "TransactionTax" -> RowRule(
+      IbkrSection.CashTransaction,
+      Some(SummaryLevel),
+      WithoutId.Fail,
+      RowIdentity.TransactionFee
+    )
   )
 
   private val KeptElements: Set[String] =
     RowRules.keySet + StatementElement + SecurityElement + OpenPositionElement
 
-  /** The statements in the response `xml`, in the order the response lists them. Fails when the
-    * text is not an Activity Flex Query response, or when a kept row lacks an attribute the sync
-    * needs.
+  /** The statements in the response `xml`, in the order the response lists them. Fails on an
+    * invalid Flex response, a missing or invalid required field, or conflicting transaction fee
+    * rows or identifiers.
     */
   def parse(xml: String): Either[IbkrStatementError, List[IbkrStatement]] =
     for {
@@ -143,11 +165,12 @@ object IbkrStatementParser {
       from <- date(FromDateAttribute)
       to <- date(ToDateAttribute)
       rows <- ruled.traverse { case (element, rule) => rowOf(rule, element) }
+      distinctRows <- IbkrTransactionFees.statementRows(rows.flatten)
     } yield IbkrStatement(
       IbkrAccountId(account),
       from,
       to,
-      rows.flatten,
+      distinctRows,
       body.filter(_.name == SecurityElement).flatMap(securityOf),
       body.filter(_.name == OpenPositionElement).flatMap(openPositionOf)
     )
@@ -161,11 +184,11 @@ object IbkrStatementParser {
 
     val atAnotherLevel =
       rule.level.exists(expected => attribute(Name.LevelOfDetail).exists(_ != expected))
-    if (atAnotherLevel) Right(None)
+    if (atAnotherLevel || !rule.identity.accepts(element.attributes)) Right(None)
     else
-      attribute(Name.TransactionId) match {
+      attribute(rule.identity.attribute) match {
         case Some(id) =>
-          val transactionId = IbkrTransactionId(id)
+          val transactionId = rule.identity.storedId(id)
           for {
             text <- attribute(Name.ReportDate).toRight[IbkrStatementError](
               IbkrStatementError
@@ -182,7 +205,7 @@ object IbkrStatementParser {
           rule.withoutId match {
             case WithoutId.Skip => Right(None)
             case WithoutId.Fail =>
-              Left(IbkrStatementError.MissingAttribute(rule.section, None, Name.TransactionId))
+              Left(IbkrStatementError.MissingAttribute(rule.section, None, rule.identity.attribute))
           }
       }
   }

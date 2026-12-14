@@ -10,7 +10,8 @@ import java.time.LocalDate
   * @param accountId
   *   the account the row is stored under
   * @param transactionId
-  *   IB's id of the row, unique within its section
+  *   the row's storage id. Transaction Fees rows prefix IB's id to keep it distinct from Cash
+  *   Transactions ids
   * @param reportDate
   *   the booking date IB selects statement rows by
   * @param attributes
@@ -29,6 +30,9 @@ final case class IbkrStatementRow(
     * value: an empty string, `-`, `--` or `N/A`.
     */
   def attribute(name: String): Option[String] = IbkrAttributes.value(attributes, name)
+
+  private[pillar] def reported: IbkrReportedRow =
+    IbkrReportedRow(section, transactionId, reportDate, attributes)
 
   /** The `ref` of the row's own operation: its section and its transaction id, such as
     * `trade/123456`. It is unique within the account, since a section's transaction ids are.
