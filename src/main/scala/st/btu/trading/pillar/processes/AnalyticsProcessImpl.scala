@@ -41,12 +41,21 @@ final class AnalyticsProcessImpl[F[_]: Temporal: Logging: GenUUID](
 )(implicit WL: WithLocal[F, ProcessContext])
     extends AnalyticsProcess[F] {
 
+  private val loop = new AnalyticsProcessImpl.AccountLoop[F](
+    accounts,
+    targets,
+    dispatcher,
+    systemAlerts,
+    config.interval,
+    channels
+  )
+
   def run: Stream[F, Unit] = config.startup match {
     case AnalyticsStartup.TrailingWindow =>
-      poll((accountId, today) => recompute(accountId, trailingStart(today), today))
+      loop.poll((accountId, today) => recompute(accountId, trailingStart(today), today))
     case AnalyticsStartup.RebuildHistory =>
       Stream.eval(Ref.of[F, Set[AccountId]](Set.empty)).flatMap { rebuilt =>
-        poll { (accountId, today) =>
+        loop.poll { (accountId, today) =>
           val trailingFrom = trailingStart(today)
           for {
             completed <- rebuilt.get.map(_(accountId))
@@ -72,32 +81,6 @@ final class AnalyticsProcessImpl[F[_]: Temporal: Logging: GenUUID](
       points.headOption.map(_.date).filter(_.isBefore(trailingFrom)).getOrElse(trailingFrom)
     }
 
-  private def poll(recomputeAccount: (AccountId, LocalDate) => F[Unit]): Stream[F, Unit] =
-    ProcessLoop.restarting("analytics", config.interval, systemAlerts)(runBatch(recomputeAccount))
-
-  private def runBatch(recomputeAccount: (AccountId, LocalDate) => F[Unit]): F[Unit] =
-    for {
-      accountList <- accounts.allAccounts
-      today <- UtcClock.todayUtc[F]
-      _ <- Stream
-        .emits(accountList.map(_.id))
-        .flatMap { accountId =>
-          processAccount(accountId, recomputeAccount(accountId, today))
-        }
-        .compile
-        .drain
-    } yield ()
-
-  private def processAccount(accountId: AccountId, recomputeAccount: => F[Unit]): Stream[F, Unit] =
-    Stream
-      .eval(TraceIds.next[F])
-      .flatMap { uuid =>
-        Stream.eval(recomputeAccount.local(_.copy(traceId = uuid, accountId = accountId)))
-      }
-      .handleErrorWith { e =>
-        Stream.eval(errorCause"Analytics recompute failed for account ${accountId.value}" (e))
-      }
-
   private def recompute(accountId: AccountId, from: LocalDate, today: LocalDate): F[Unit] =
     for {
       series <- valuationService.dailySeries(accountId, from, today)
@@ -107,33 +90,8 @@ final class AnalyticsProcessImpl[F[_]: Temporal: Logging: GenUUID](
       now <- UtcClock.nowUtc[F]
       snapshot = PortfolioSnapshot(holdings, PortfolioMetrics.byPeriod(points, today), now)
       _ <- snapshots.save(accountId, snapshot)
-      _ <- checkDrift(accountId, holdings)
+      _ <- loop.checkDrift(accountId, holdings)
     } yield ()
-
-  private def checkDrift(accountId: AccountId, holdings: PositionSnapshot): F[Unit] =
-    for {
-      accountTargets <- targets.byAccount(accountId)
-      drifts = Rebalancer.drift(Allocation.of(holdings), holdings, accountTargets)
-      now <- UtcClock.nowUtc[F]
-      _ <- drifts.filter(_.breached).traverse(dispatchDrift(accountId, _, now))
-    } yield ()
-
-  private def dispatchDrift(accountId: AccountId, d: Drift, now: ZonedDateTime): F[Unit] = {
-    val ruleKey = s"drift:${accountId.value}:${d.dimension.value}:${d.key}"
-    val alert = Alert(
-      ruleKey,
-      None,
-      AlertKind.AllocationDrift,
-      s"Allocation drift: ${d.dimension.value}/${d.key}",
-      s"Target ${pct(d.targetPct)}, actual ${pct(d.actualPct)}, drift ${pct(d.driftPct)}",
-      Some(d.driftPct),
-      now
-    )
-    dispatcher.dispatch(alert, AnalyticsProcessImpl.DriftAlertPolicy, channels).void
-  }
-
-  private def pct(v: BigDecimal): String =
-    s"${v.setScale(AnalyticsProcessImpl.PercentScale, RoundingMode.HALF_UP)}%"
 }
 
 object AnalyticsProcessImpl {
@@ -143,6 +101,28 @@ object AnalyticsProcessImpl {
   private val DriftAlertPolicy = DeliveryPolicy(cooldown = 1.day)
 
   private val PercentScale = 2
+
+  /** Refreshes each account's published analytics and checks drift using the returned holdings. A
+    * failed account refresh is logged and this pass continues with the other accounts.
+    */
+  def createWithAccountRefresh[I[_]: Functor, F[_]: Temporal: GenUUID](
+    accounts: AccountStorage[F],
+    refresh: (AccountId, LocalDate) => F[PositionSnapshot],
+    targets: AllocationTargetStorage[F],
+    dispatcher: AlertDispatcher[F],
+    systemAlerts: SystemAlerts[F],
+    interval: FiniteDuration,
+    channels: List[String]
+  )(implicit logs: Logs[I, F], WL: WithLocal[F, ProcessContext]): I[AnalyticsProcess[F]] =
+    logs.forService[AnalyticsProcess[F]].map { implicit log =>
+      val loop = new AccountLoop[F](accounts, targets, dispatcher, systemAlerts, interval, channels)
+      new AnalyticsProcess[F] {
+        def run: Stream[F, Unit] =
+          loop.poll((accountId, today) =>
+            refresh(accountId, today).flatMap(loop.checkDrift(accountId, _))
+          )
+      }
+    }
 
   /** Wires the analytics process backed by the given storages, valuation service and dispatcher.
     */
@@ -172,4 +152,68 @@ object AnalyticsProcessImpl {
           channels
         )
       )
+
+  private final class AccountLoop[F[_]: Temporal: Logging: GenUUID](
+    accounts: AccountStorage[F],
+    targets: AllocationTargetStorage[F],
+    dispatcher: AlertDispatcher[F],
+    systemAlerts: SystemAlerts[F],
+    interval: FiniteDuration,
+    channels: List[String]
+  )(implicit WL: WithLocal[F, ProcessContext]) {
+
+    def poll(recomputeAccount: (AccountId, LocalDate) => F[Unit]): Stream[F, Unit] =
+      ProcessLoop.restarting("analytics", interval, systemAlerts)(runBatch(recomputeAccount))
+
+    private def runBatch(recomputeAccount: (AccountId, LocalDate) => F[Unit]): F[Unit] =
+      for {
+        accountList <- accounts.allAccounts
+        today <- UtcClock.todayUtc[F]
+        _ <- Stream
+          .emits(accountList.map(_.id))
+          .flatMap { accountId =>
+            processAccount(accountId, recomputeAccount(accountId, today))
+          }
+          .compile
+          .drain
+      } yield ()
+
+    private def processAccount(
+      accountId: AccountId,
+      recomputeAccount: => F[Unit]
+    ): Stream[F, Unit] =
+      Stream
+        .eval(TraceIds.next[F])
+        .flatMap { uuid =>
+          Stream.eval(recomputeAccount.local(_.copy(traceId = uuid, accountId = accountId)))
+        }
+        .handleErrorWith { e =>
+          Stream.eval(errorCause"Analytics recompute failed for account ${accountId.value}" (e))
+        }
+
+    def checkDrift(accountId: AccountId, holdings: PositionSnapshot): F[Unit] =
+      for {
+        accountTargets <- targets.byAccount(accountId)
+        drifts = Rebalancer.drift(Allocation.of(holdings), holdings, accountTargets)
+        now <- UtcClock.nowUtc[F]
+        _ <- drifts.filter(_.breached).traverse(dispatchDrift(accountId, _, now))
+      } yield ()
+
+    private def dispatchDrift(accountId: AccountId, d: Drift, now: ZonedDateTime): F[Unit] = {
+      val ruleKey = s"drift:${accountId.value}:${d.dimension.value}:${d.key}"
+      val alert = Alert(
+        ruleKey,
+        None,
+        AlertKind.AllocationDrift,
+        s"Allocation drift: ${d.dimension.value}/${d.key}",
+        s"Target ${pct(d.targetPct)}, actual ${pct(d.actualPct)}, drift ${pct(d.driftPct)}",
+        Some(d.driftPct),
+        now
+      )
+      dispatcher.dispatch(alert, DriftAlertPolicy, channels).void
+    }
+
+    private def pct(v: BigDecimal): String =
+      s"${v.setScale(PercentScale, RoundingMode.HALF_UP)}%"
+  }
 }

@@ -31,9 +31,10 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
   tickerSources: TickerSourceStorage[F],
   directory: InstrumentDirectory[F],
   sources: MarketDataSources[F],
-  rates: RateTickerConfig,
+  ratesFor: AccountId => List[RateTickerConfig],
   disposalInputs: Option[HeldInstrumentsServiceImpl.DisposalInputs[F]],
-  transferLotOverrides: Option[TransferLotOverrideStorage[F]]
+  transferLotOverrides: Option[TransferLotOverrideStorage[F]],
+  accountRates: Option[HeldInstrumentsServiceImpl.AccountRateInputs[F]]
 )(implicit F: MonadThrow[F], clock: Clock[F])
     extends HeldInstrumentsService[F] {
   import HeldInstrumentsServiceImpl.*
@@ -81,13 +82,54 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
       listed <- watchlist.byAccount(account.id).map(_.map(_.ticker).toSet)
       // Two instruments can share a ticker, such as one listed on two boards: the first stands.
       _ <- instruments.distinctBy(_.ticker).traverse_(watch(account.id, listed, now, _))
+      additionalCurrencies <- accountRates.fold(F.pure(Set.empty[Currency])) { inputs =>
+        retainedCurrencies(account.id, now.toInstant, held, inputs)
+      }
       _ <- addRateTickers(
         account.id,
-        currenciesOf(history, instruments, costs) ++ disposalCurrencies ++ lotCurrencies,
+        currenciesOf(history, instruments, costs) ++ disposalCurrencies ++ lotCurrencies ++
+          additionalCurrencies,
         now
       )
     } yield ()
   }
+
+  private def retainedCurrencies(
+    accountId: AccountId,
+    until: Instant,
+    held: List[BrokerInstrument],
+    inputs: AccountRateInputs[F]
+  ): F[Set[Currency]] =
+    for {
+      history <- inputs.retained.operationsBefore(accountId, until)
+      executed = history.filter(_.state == OperationState.Executed)
+      known = held.map(instrument => instrument.instrument -> instrument).toMap
+      keys = executed.iterator
+        .filter(_.quantity.signum != 0)
+        .flatMap(_.instrument)
+        .toList
+        .distinct
+        .sorted
+      records <- keys.traverse(key =>
+        known
+          .get(key)
+          .fold(inputs.brokerInstruments.find(key).flatMap {
+            case some @ Some(_) => F.pure(some)
+            case None => lookUp(accountId, key)
+          })(record => F.pure(Some(record)))
+      )
+      instruments = records.flatten
+      metadataCurrencies <- instruments.map(_.ticker).distinct.traverse { ticker =>
+        inputs.instrumentMetadata.find(ticker).flatMap {
+          case None => F.pure(Option.empty[Currency])
+          case Some(metadata) =>
+            MarketDataSources
+              .sourceOf(sources, ticker)
+              .map(source => Option.when(metadata.origin.source == source)(metadata.currency))
+        }
+      }
+    } yield executed.map(_.currency).toSet ++ instruments.map(_.currency) ++
+      metadataCurrencies.flatten
 
   private def disposalCurrenciesOf(
     accountId: AccountId,
@@ -236,7 +278,7 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
     currencies: Set[Currency],
     now: ZonedDateTime
   ): F[Unit] = {
-    val wanted = rateTickersOf(currencies)
+    val wanted = rateTickersOf(currencies, ratesFor(accountId))
     F.whenA(wanted.nonEmpty)(
       watchlist.byAccount(accountId).map(_.map(_.ticker).toSet).flatMap { listed =>
         wanted.filterNot(rate => listed(rate.ticker)).traverse_(addRateTicker(accountId, _, now))
@@ -246,8 +288,12 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
 
   // The rate ticker of each currency into each base currency it is not, in the order of the tickers.
   // A ticker that several currencies share is added once, for the first of them.
-  private def rateTickersOf(currencies: Set[Currency]): List[RateTicker] =
+  private def rateTickersOf(
+    currencies: Set[Currency],
+    configs: List[RateTickerConfig]
+  ): List[RateTicker] =
     (for {
+      rates <- configs
       base <- rates.baseCurrencies.toList
       currency <- currencies.toList.filter(_ != base)
     } yield RateTicker(FxRates.rateTicker(currency, base, rates.fxTickers), currency))
@@ -262,6 +308,12 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
 }
 
 object HeldInstrumentsServiceImpl {
+
+  private final case class AccountRateInputs[F[_]](
+    retained: AccountOperationStorage.RetainedHistory[F],
+    brokerInstruments: BrokerInstrumentStorage[F],
+    instrumentMetadata: InstrumentStorage[F]
+  )
 
   private final case class DisposalInputs[F[_]](
     retained: AccountOperationStorage.RetainedHistory[F],
@@ -300,7 +352,8 @@ object HeldInstrumentsServiceImpl {
       tickerSources,
       directory,
       sources,
-      rates,
+      _ => List(rates),
+      None,
       None,
       None
     )
@@ -325,8 +378,9 @@ object HeldInstrumentsServiceImpl {
       tickerSources,
       directory,
       sources,
-      rates,
+      _ => List(rates),
       Some(DisposalInputs(operations, transferDisposals)),
+      None,
       None
     )
 
@@ -351,9 +405,41 @@ object HeldInstrumentsServiceImpl {
       tickerSources,
       directory,
       sources,
-      rates,
+      _ => List(rates),
       Some(DisposalInputs(operations, transferDisposals)),
-      Some(transferLotOverrides)
+      Some(transferLotOverrides),
+      None
+    )
+
+  /** Discovers each account's rate tickers from its retained operations and stored instrument
+    * metadata, using each supplied rate configuration independently.
+    */
+  def createForAccountRates[I[_]: Functor, F[_]: MonadThrow: Clock](
+    accounts: AccountStorage[F],
+    operations: AccountOperationStorage.RetainedHistory[F],
+    transferCosts: TransferCostStorage[F],
+    watchlist: WatchlistStorage[F],
+    tickerSources: TickerSourceStorage[F],
+    directory: InstrumentDirectory[F],
+    sources: MarketDataSources[F],
+    ratesFor: AccountId => List[RateTickerConfig],
+    transferDisposals: TransferDisposalStorage[F],
+    transferLotOverrides: TransferLotOverrideStorage[F],
+    brokerInstruments: BrokerInstrumentStorage[F],
+    instrumentMetadata: InstrumentStorage[F]
+  )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
+    make(
+      accounts,
+      operations,
+      transferCosts,
+      watchlist,
+      tickerSources,
+      directory,
+      sources,
+      ratesFor,
+      Some(DisposalInputs(operations, transferDisposals)),
+      Some(transferLotOverrides),
+      Some(AccountRateInputs(operations, brokerInstruments, instrumentMetadata))
     )
 
   private def make[I[_]: Functor, F[_]: MonadThrow: Clock](
@@ -364,9 +450,10 @@ object HeldInstrumentsServiceImpl {
     tickerSources: TickerSourceStorage[F],
     directory: InstrumentDirectory[F],
     sources: MarketDataSources[F],
-    rates: RateTickerConfig,
+    ratesFor: AccountId => List[RateTickerConfig],
     disposalInputs: Option[DisposalInputs[F]],
-    transferLotOverrides: Option[TransferLotOverrideStorage[F]]
+    transferLotOverrides: Option[TransferLotOverrideStorage[F]],
+    accountRates: Option[AccountRateInputs[F]]
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     logs
       .forService[HeldInstrumentsService[F]]
@@ -379,9 +466,10 @@ object HeldInstrumentsServiceImpl {
           tickerSources,
           directory,
           sources,
-          rates,
+          ratesFor,
           disposalInputs,
-          transferLotOverrides
+          transferLotOverrides,
+          accountRates
         )
       )
 }

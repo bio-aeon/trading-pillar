@@ -16,12 +16,13 @@ import st.btu.trading.pillar.storages.{
 import st.btu.trading.pillar.strategy.indicators.Indicators.divide
 
 import java.time.{LocalDate, ZoneOffset}
+import scala.collection.mutable
 
 // Rules:
 //  - Only executed operations are considered.
-//  - Operations are loaded from `from - OperationHistoryYears` (not just `from`) so that positions, cash
-//    and the cumulative `invested` figure are all complete at `from`, even when the account's
-//    true history starts long before the requested window.
+//  - Earlier operations establish the opening holdings, cash and invested amounts. The bounded
+//    service reads back `OperationHistoryYears` from `from`. The reporting service reads all
+//    retained operations.
 //  - Positions per instrument: Holdings of the executed operations, the sum of their signed
 //    `quantity`, which is already in executed units, so a partly filled buy adds only what was
 //    filled.
@@ -51,7 +52,7 @@ import java.time.{LocalDate, ZoneOffset}
 //    currency/ticker is recorded in `unpricedInstruments`; an instrument the directory does not
 //    know is excluded and recorded in `unmappedInstruments`.
 final class PortfolioValuationServiceImpl[F[_]] private (
-  operations: AccountOperationStorage[F],
+  loadOperations: PortfolioValuationServiceImpl.OperationLoad[F],
   directory: InstrumentDirectory[F],
   instruments: InstrumentStorage[F],
   sources: MarketDataSources[F],
@@ -67,8 +68,23 @@ final class PortfolioValuationServiceImpl[F[_]] private (
   import PortfolioValuationServiceImpl.*
 
   def dailySeries(accountId: AccountId, from: LocalDate, to: LocalDate): F[ValuationSeries] =
+    report(accountId, from, to, Set.empty).map(_.series)
+
+  private def report(
+    accountId: AccountId,
+    from: LocalDate,
+    to: LocalDate,
+    snapshotDates: Set[LocalDate]
+  ): F[PortfolioValuationReport] =
     if (to.isBefore(from))
-      F.pure(ValuationSeries(accountId, config.baseCurrency, Vector.empty, Set.empty, Set.empty))
+      F.pure(
+        PortfolioValuationReport(
+          ValuationSeries(accountId, config.baseCurrency, Vector.empty, Set.empty, Set.empty),
+          Vector.empty,
+          Vector.empty,
+          Vector.empty
+        )
+      )
     else
       for {
         ops <- loadExecutedOperations(accountId, from, to)
@@ -79,13 +95,8 @@ final class PortfolioValuationServiceImpl[F[_]] private (
         tickerBars <- loadTickerBars(held.values, lookbackFrom, to)
         fxBars <- loadFxBars(neededCurrencies(ops, held), lookbackFrom, to)
         ctx = PricingContext(held, tickerBars, fxBars, config.baseCurrency, windowFor)
-        (points, unpriced) = buildSeries(from, to, ops, ctx)
-      } yield ValuationSeries(accountId, config.baseCurrency, points, unpriced, keys -- held.keySet)
+      } yield buildReport(accountId, from, to, ops, ctx, keys -- held.keySet, snapshotDates)
 
-  // Same loading/pricing pipeline as dailySeries, narrowed to a single date: loadExecutedOperations
-  // already loads everything up to and including `date` (OperationHistoryYears lookback, exclusive upper
-  // bound at date + 1 day), so folding every returned operation into one CashState via applyOps
-  // yields exactly the state as of `date` - there is no [from, to) range to walk day by day.
   def positionsAsOf(accountId: AccountId, date: LocalDate): F[PositionSnapshot] =
     for {
       ops <- loadExecutedOperations(accountId, date, date)
@@ -95,42 +106,20 @@ final class PortfolioValuationServiceImpl[F[_]] private (
       fxBars <- loadFxBars(neededCurrencies(ops, held), lookbackFrom, date)
       ctx = PricingContext(held, tickerBars, fxBars, config.baseCurrency, _ => lookbackFrom)
       state = applyOps(CashState.empty, ops.map(_._2))
-      (cashBase, _) = convertBucket(state.cashByCurrency, date, ctx)
-      priced = state.positions.iterator
-        .filterNot { case (instrument, _) => ctx.held.get(instrument).exists(_.expiredOn(date)) }
-        .map { case (instrument, qty) => valueOnePosition(instrument, qty, date, ctx) }
-        .toVector
-      total = cashBase + priced.iterator.flatMap(_.position.value).sum
-      positions = priced.map(_.position).map { p =>
-        p.copy(weight = p.value.flatMap(weightOf(_, total)))
-      }
-    } yield PositionSnapshot(
-      date,
-      config.baseCurrency,
-      positions.sortBy(_.instrument),
-      cashBase,
-      total,
-      priced.iterator.flatMap(_.dayChange).sum,
-      positions.count(_.value.isEmpty)
-    )
+    } yield snapshot(state, date, ctx, conversionOn(date, ctx))
 
   private def loadExecutedOperations(
     accountId: AccountId,
     from: LocalDate,
     to: LocalDate
-  ): F[Vector[(LocalDate, AccountOperation)]] = {
-    val since =
-      from.minusYears(OperationHistoryYears.toLong).atStartOfDay(ZoneOffset.UTC).toInstant
-    val until = to.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant
-    operations
-      .operations(accountId, since, until)
+  ): F[Vector[(LocalDate, AccountOperation)]] =
+    loadOperations(accountId, from, to)
       .map(
         _.iterator
           .filter(_.state == OperationState.Executed)
           .map(op => op.occurredOn -> op)
           .toVector
       )
-  }
 
   private def priceWindowFor(from: LocalDate, to: LocalDate): LocalDate => LocalDate = {
     val rollingStart = config.recomputeDays.map(days => to.minusDays(days.toLong))
@@ -192,60 +181,83 @@ final class PortfolioValuationServiceImpl[F[_]] private (
     currencies: Set[Currency],
     lookbackFrom: LocalDate,
     to: LocalDate
-  ): F[Map[Currency, Vector[Bar]]] =
+  ): F[Map[Currency, RateSeries]] =
     currencies.toVector
       .traverse { ccy =>
-        FxRates
-          .loadBars(
-            priceHistory,
-            sources,
-            config.fxTickers,
-            ccy,
-            config.baseCurrency,
-            lookbackFrom,
-            to
-          )
-          .map(ccy -> _)
+        val ticker = FxRates.rateTicker(ccy, config.baseCurrency, config.fxTickers)
+        for {
+          source <- MarketDataSources.sourceOf(sources, ticker)
+          bars <- ConfiguredBars.loadFrom(priceHistory, source, ticker, lookbackFrom, to)
+        } yield ccy -> RateSeries(ticker, source, bars)
       }
       .map(_.toMap)
 
   // Single pass over [from, to]: operations dated before `from` are folded into the initial
   // running state (so positions/cash/invested are complete at `from`); operations within the
   // window are grouped by their own date and applied as that date is reached.
-  private def buildSeries(
+  private def buildReport(
+    accountId: AccountId,
     from: LocalDate,
     to: LocalDate,
     ops: Vector[(LocalDate, AccountOperation)],
-    ctx: PricingContext
-  ): (Vector[ValuationPoint], Set[String]) = {
+    ctx: PricingContext,
+    unmapped: Set[InstrumentKey],
+    snapshotDates: Set[LocalDate]
+  ): PortfolioValuationReport = {
     val (before, within) = ops.partition { case (date, _) => date.isBefore(from) }
     val withinByDate = within.groupBy(_._1)
-    val initialState = applyOps(CashState.empty, before.map(_._2))
-    val dates = Iterator.iterate(from)(_.plusDays(1)).takeWhile(!_.isAfter(to)).toVector
+    var state = applyOps(CashState.empty, before.map(_._2))
+    val points = Vector.newBuilder[ValuationPoint]
+    val snapshots = Vector.newBuilder[PositionSnapshot]
+    val unpriced = mutable.Set.empty[String]
+    val missing = mutable.Map.empty[Currency, MissingValuationRate]
+    val samples = mutable.Map.empty[Currency, ValuationRateSample]
 
-    val (_, points, unpriced) =
-      dates.foldLeft((initialState, Vector.empty[ValuationPoint], Set.empty[String])) {
-        case ((state, points, unpriced), date) =>
-          val todaysOps = withinByDate.getOrElse(date, Vector.empty).map(_._2)
-          val newState = applyOps(state, todaysOps)
-          val todaysFlow =
-            todaysOps.filter(isExternalFlow).groupMapReduce(_.currency)(_.amount)(_ + _)
-
-          val (cashBase, cashUnpriced) = convertBucket(newState.cashByCurrency, date, ctx)
-          val (investedBase, investedUnpriced) =
-            convertBucket(newState.investedByCurrency, date, ctx)
-          val (flowBase, flowUnpriced) = convertBucket(todaysFlow, date, ctx)
-          val (positionsBase, posUnpriced) = valuePositions(newState.positions, date, ctx)
-
-          val point = ValuationPoint(date, cashBase + positionsBase, investedBase, flowBase)
-          (
-            newState,
-            points :+ point,
-            unpriced ++ cashUnpriced ++ investedUnpriced ++ flowUnpriced ++ posUnpriced
-          )
+    def watchingFx(date: LocalDate, pricing: PricingContext): Conversion = (amount, currency) =>
+      if (currency == pricing.baseCurrency) Some(amount)
+      else {
+        val rate = rateSample(amount, currency, date, pricing)
+        if (amount.signum != 0) {
+          rate match {
+            case Some(sample) =>
+              if (samples.get(currency).forall(_.valuedOn.isBefore(date))) {
+                samples.update(currency, sample)
+              }
+            case None =>
+              val ticker = FxRates.rateTicker(currency, pricing.baseCurrency, config.fxTickers)
+              if (!missing.contains(currency)) {
+                missing.update(currency, MissingValuationRate(currency, ticker, date))
+              }
+          }
+        }
+        rate.map(_.converted)
       }
 
-    (points, unpriced)
+    Iterator.iterate(from)(_.plusDays(1)).takeWhile(!_.isAfter(to)).foreach { date =>
+      val todaysOps = withinByDate.getOrElse(date, Vector.empty).map(_._2)
+      state = applyOps(state, todaysOps)
+      val todaysFlow =
+        todaysOps.filter(isExternalFlow).groupMapReduce(_.currency)(_.amount)(_ + _)
+      val convert = watchingFx(date, ctx)
+      val (cash, cashUnpriced) = convertBucket(state.cashByCurrency, ctx.baseCurrency, convert)
+      val (invested, investedUnpriced) =
+        convertBucket(state.investedByCurrency, ctx.baseCurrency, convert)
+      val (flow, flowUnpriced) = convertBucket(todaysFlow, ctx.baseCurrency, convert)
+      val (positions, positionUnpriced) = valuePositions(state.positions, date, ctx, convert)
+      points += ValuationPoint(date, cash + positions, invested, flow)
+      unpriced ++= cashUnpriced ++ investedUnpriced ++ flowUnpriced ++ positionUnpriced
+      if (snapshotDates.contains(date)) {
+        val pricing = ctx.copy(lookbackFrom = _ => date.minusDays(config.priceLookback.toLong))
+        snapshots += snapshot(state, date, pricing, watchingFx(date, pricing))
+      }
+    }
+
+    PortfolioValuationReport(
+      ValuationSeries(accountId, ctx.baseCurrency, points.result(), unpriced.toSet, unmapped),
+      snapshots.result(),
+      missing.values.toVector.sortBy(_.currency.value),
+      samples.values.toVector.sortBy(_.currency.value)
+    )
   }
 
   private def applyOps(state: CashState, ops: Vector[AccountOperation]): CashState = {
@@ -268,53 +280,78 @@ final class PortfolioValuationServiceImpl[F[_]] private (
   // zero balance is never reported (nothing was actually excluded).
   private def convertBucket(
     byCurrency: Map[Currency, BigDecimal],
-    date: LocalDate,
-    ctx: PricingContext
+    baseCurrency: Currency,
+    convert: Conversion
   ): (BigDecimal, Set[String]) =
     byCurrency.foldLeft((Zero, Set.empty[String])) { case ((sum, unpriced), (currency, amount)) =>
-      if (currency == ctx.baseCurrency || amount == Zero) (sum + amount, unpriced)
+      if (currency == baseCurrency || amount == Zero) (sum + amount, unpriced)
       else
-        fxRateOnOrBefore(currency, date, ctx) match {
-          case Some(rate) => (sum + amount * rate, unpriced)
+        convert(amount, currency) match {
+          case Some(value) => (sum + value, unpriced)
           case None => (sum, unpriced + currency.value)
         }
     }
 
-  // Aggregate form used by dailySeries/buildSeries: sums every position's base-currency value,
-  // and separately collects the tickers of *mapped* positions that couldn't be priced (an unmapped
-  // instrument is already reported via unmappedInstruments, once per dailySeries call, not here).
+  // Futures contribute to the daily total through settled cash. Their exposure and day change
+  // require FX only on snapshot dates. Unmapped positions have their own diagnostic.
   private def valuePositions(
     positions: Map[InstrumentKey, BigDecimal],
     date: LocalDate,
-    ctx: PricingContext
+    ctx: PricingContext,
+    convert: Conversion
   ): (BigDecimal, Set[String]) =
-    positions.foldLeft((Zero, Set.empty[String])) { case ((sum, unpriced), (instrument, qty)) =>
-      val priced = valueOnePosition(instrument, qty, date, ctx).position
-      priced.value match {
-        case Some(value) => (sum + value, unpriced)
-        // Mapped but unpriced: report the ticker. Unmapped (ticker is also None): already
-        // reported via unmappedInstruments, leave the unpriced set untouched.
-        case None => (sum, priced.ticker.fold(unpriced)(t => unpriced + t.value))
-      }
+    openPositions(positions, date, ctx).foldLeft((Zero, Set.empty[String])) {
+      case (totals @ (sum, unpriced), (instrument, qty)) =>
+        ctx.held.get(instrument).filterNot(_.isFuture) match {
+          case Some(held) =>
+            val value =
+              shareValue(qty, closesFor(held, date, ctx), amount => convert(amount, held.currency))
+            value match {
+              case Some(value) => (sum + value, unpriced)
+              case None => (sum, unpriced + held.ticker.value)
+            }
+          case None => totals
+        }
     }
 
-  // Per-position pricing/FX logic shared by valuePositions (dailySeries) and positionsAsOf: prices
-  // one instrument/quantity pair as of `date`. `price` is the last known close in the instrument's
-  // own currency (unconverted); `value` is that price times `qty`, converted to ctx.baseCurrency -
-  // None when the directory does not know the instrument, no close is known on or before `date`,
-  // or (for a non-base currency) no FX rate is known on or before `date`. `dayReturn` compares
-  // that close with the one before it, still in the instrument's own currency. `dayChange` is what
-  // that move adds to `value`, converted at the rate `value` used, so it is set exactly when
-  // `value` and `dayReturn` both are. A future is the exception: its `value` is zero whether or not
-  // a close or a rate is known, and its `future` says what it controls. Its `dayChange` is the
-  // move of the price over the previous close times the contracts and the money of a point, at the
-  // rate the exposure used, and is unset without terms. `weight` is always None here; it depends
-  // on a snapshot-wide total only positionsAsOf computes.
+  private def openPositions(
+    positions: Map[InstrumentKey, BigDecimal],
+    date: LocalDate,
+    ctx: PricingContext
+  ): Iterator[(InstrumentKey, BigDecimal)] =
+    positions.iterator
+      .filterNot { case (instrument, _) => ctx.held.get(instrument).exists(_.expiredOn(date)) }
+
+  private def snapshot(
+    state: CashState,
+    date: LocalDate,
+    ctx: PricingContext,
+    convert: Conversion
+  ): PositionSnapshot = {
+    val (cash, _) = convertBucket(state.cashByCurrency, ctx.baseCurrency, convert)
+    val priced = openPositions(state.positions, date, ctx).map { case (instrument, qty) =>
+      valueOnePosition(instrument, qty, date, ctx, convert)
+    }.toVector
+    val total = cash + priced.iterator.flatMap(_.position.value).sum
+    val positions =
+      priced.map(_.position).map(p => p.copy(weight = p.value.flatMap(weightOf(_, total))))
+    PositionSnapshot(
+      date,
+      ctx.baseCurrency,
+      positions.sortBy(_.instrument),
+      cash,
+      total,
+      priced.iterator.flatMap(_.dayChange).sum,
+      positions.count(_.value.isEmpty)
+    )
+  }
+
   private def valueOnePosition(
     instrument: InstrumentKey,
     qty: BigDecimal,
     date: LocalDate,
-    ctx: PricingContext
+    ctx: PricingContext,
+    convert: Conversion
   ): PricedPosition =
     ctx.held.get(instrument) match {
       case None =>
@@ -337,13 +374,9 @@ final class PortfolioValuationServiceImpl[F[_]] private (
           None
         )
       case Some(held) =>
-        val closes =
-          ctx.tickerBars.get(held.ticker).flatMap { bars =>
-            val from = ctx.lookbackFrom(date)
-            latestCloses(bars, date, from).filter(c => acceptsClose(c.date, from))
-          }
+        val closes = closesFor(held, date, ctx)
         def inBase(amount: BigDecimal): Option[BigDecimal] =
-          toBase(amount, held.currency, date, ctx)
+          convert(amount, held.currency)
         val figures =
           if (held.isFuture) futureFigures(held.futureTerms, qty, closes, inBase)
           else shareFigures(qty, closes, inBase)
@@ -368,13 +401,30 @@ final class PortfolioValuationServiceImpl[F[_]] private (
         )
     }
 
+  private def closesFor(
+    held: HeldInstrument,
+    date: LocalDate,
+    ctx: PricingContext
+  ): Option[LatestCloses] =
+    ctx.tickerBars.get(held.ticker).flatMap { bars =>
+      val from = ctx.lookbackFrom(date)
+      latestCloses(bars, date, from).filter(c => acceptsClose(c.date, from))
+    }
+
+  private def shareValue(
+    qty: BigDecimal,
+    closes: Option[LatestCloses],
+    inBase: BigDecimal => Option[BigDecimal]
+  ): Option[BigDecimal] =
+    closes.flatMap(c => inBase(c.last * qty))
+
   private def shareFigures(
     qty: BigDecimal,
     closes: Option[LatestCloses],
     inBase: BigDecimal => Option[BigDecimal]
   ): Figures =
     Figures(
-      closes.flatMap(c => inBase(c.last * qty)),
+      shareValue(qty, closes, inBase),
       closes.flatMap(_.priceChange).flatMap(change => inBase(change * qty)),
       None
     )
@@ -405,27 +455,34 @@ final class PortfolioValuationServiceImpl[F[_]] private (
   private def weightOf(value: BigDecimal, total: BigDecimal): Option[BigDecimal] =
     if (total == Zero) None else Some(value / total)
 
-  // `amount` of `currency` in ctx.baseCurrency, at the latest rate on or before `date`; None when
-  // `currency` has no rate.
-  private def toBase(
+  private def conversionOn(date: LocalDate, ctx: PricingContext): Conversion = (amount, currency) =>
+    if (currency == ctx.baseCurrency) Some(amount)
+    else rateSample(amount, currency, date, ctx).map(_.converted)
+
+  private def rateSample(
     amount: BigDecimal,
     currency: Currency,
     date: LocalDate,
     ctx: PricingContext
-  ): Option[BigDecimal] =
-    if (currency == ctx.baseCurrency) Some(amount)
-    else fxRateOnOrBefore(currency, date, ctx).map(amount * _)
-
-  private def fxRateOnOrBefore(
-    currency: Currency,
-    date: LocalDate,
-    ctx: PricingContext
-  ): Option[BigDecimal] =
+  ): Option[ValuationRateSample] =
     ctx.fxBars
       .get(currency)
-      .flatMap(FxRates.barOnOrBefore(_, date))
-      .filterNot(_.date.isBefore(ctx.lookbackFrom(date)))
-      .map(_.close)
+      .flatMap { series =>
+        FxRates
+          .barOnOrBefore(series.bars, date)
+          .filter(bar => !bar.date.isBefore(ctx.lookbackFrom(date)) && bar.close.signum > 0)
+          .map(bar =>
+            ValuationRateSample(
+              currency,
+              series.ticker,
+              series.source,
+              date,
+              bar.date,
+              bar.close,
+              amount
+            )
+          )
+      }
 
   // Money paid into the account from outside, or taken out of it: what `invested` sums.
   private def isExternalFlow(op: AccountOperation): Boolean =
@@ -444,6 +501,42 @@ final class PortfolioValuationServiceImpl[F[_]] private (
 object PortfolioValuationServiceImpl {
 
   private val Zero = BigDecimal(0)
+  private type OperationLoad[F[_]] =
+    (AccountId, LocalDate, LocalDate) => F[Vector[AccountOperation]]
+  private type Conversion = (BigDecimal, Currency) => Option[BigDecimal]
+
+  private def bounded[F[_]](operations: AccountOperationStorage[F]): OperationLoad[F] =
+    (accountId, from, to) =>
+      operations.operations(
+        accountId,
+        from.minusYears(OperationHistoryYears.toLong).atStartOfDay(ZoneOffset.UTC).toInstant,
+        to.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant
+      )
+
+  private def retained[F[_]](
+    operations: AccountOperationStorage.RetainedHistory[F]
+  ): OperationLoad[F] =
+    (accountId, _, to) =>
+      operations.operationsBefore(accountId, to.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant)
+
+  private def reporting[F[_]](
+    valuation: PortfolioValuationServiceImpl[F]
+  ): PortfolioValuationService.Reporting[F] =
+    new PortfolioValuationService.Reporting[F] {
+      def dailySeries(accountId: AccountId, from: LocalDate, to: LocalDate): F[ValuationSeries] =
+        valuation.dailySeries(accountId, from, to)
+
+      def positionsAsOf(accountId: AccountId, date: LocalDate): F[PositionSnapshot] =
+        valuation.positionsAsOf(accountId, date)
+
+      def report(
+        accountId: AccountId,
+        from: LocalDate,
+        to: LocalDate,
+        snapshotDates: Set[LocalDate]
+      ): F[PortfolioValuationReport] =
+        valuation.report(accountId, from, to, snapshotDates)
+    }
 
   // Running, not-yet-base-converted state as of some date: cash and cumulative external flow, per
   // operation currency, plus the open position per instrument, as Holdings gives them.
@@ -490,10 +583,12 @@ object PortfolioValuationServiceImpl {
   private final case class PricingContext(
     held: Map[InstrumentKey, HeldInstrument],
     tickerBars: Map[Ticker, Vector[Bar]],
-    fxBars: Map[Currency, Vector[Bar]],
+    fxBars: Map[Currency, RateSeries],
     baseCurrency: Currency,
     lookbackFrom: LocalDate => LocalDate
   )
+
+  private final case class RateSeries(ticker: Ticker, source: Source, bars: Vector[Bar])
 
   // What a position's closes make of its value, its day change and, for a future, its exposure.
   private final case class Figures(
@@ -547,6 +642,29 @@ object PortfolioValuationServiceImpl {
     priceHistory: PriceHistoryStorage[F],
     config: ValuationConfig
   ): PortfolioValuationService[F] =
+    withPriceWindow(bounded(operations), directory, instruments, sources, priceHistory, config)
+
+  /** Values the complete retained ledger and builds snapshots using the normal price window. */
+  def createReporting[F[_]: Monad](
+    operations: AccountOperationStorage.RetainedHistory[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage[F],
+    config: ValuationConfig
+  ): PortfolioValuationService.Reporting[F] =
+    reporting(
+      withPriceWindow(retained(operations), directory, instruments, sources, priceHistory, config)
+    )
+
+  private def withPriceWindow[F[_]: Monad](
+    operations: OperationLoad[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage[F],
+    config: ValuationConfig
+  ): PortfolioValuationServiceImpl[F] =
     new PortfolioValuationServiceImpl[F](
       operations,
       directory,
@@ -570,6 +688,37 @@ object PortfolioValuationServiceImpl {
     priceHistory: PriceHistoryStorage.WithOrigin[F],
     config: ValuationConfig
   ): PortfolioValuationService[F] =
+    withRetainedCloses(bounded(operations), directory, instruments, sources, priceHistory, config)
+
+  /** Values the complete retained ledger and uses the preceding retained bar at the exact origin.
+    */
+  def createReportingWithPrecedingBar[F[_]: MonadThrow](
+    operations: AccountOperationStorage.RetainedHistory[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig
+  ): PortfolioValuationService.Reporting[F] =
+    reporting(
+      withRetainedCloses(
+        retained(operations),
+        directory,
+        instruments,
+        sources,
+        priceHistory,
+        config
+      )
+    )
+
+  private def withRetainedCloses[F[_]: MonadThrow](
+    operations: OperationLoad[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig
+  ): PortfolioValuationServiceImpl[F] =
     new PortfolioValuationServiceImpl[F](
       operations,
       directory,

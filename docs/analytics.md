@@ -165,13 +165,22 @@ negative) from account inception through that date; `cashFlow` is just that date
 a day with neither) - this is exactly the `(invested, cashFlow)` pair persisted through
 `PortfolioValuationStorage`. One point per calendar day in `[from, to]`, inclusive.
 
+`createReporting` and `createReportingWithPrecedingBar` take a retained operation store and
+return a service with `report`. It reads the full retained ledger through the last requested
+day and computes the daily series and the holdings snapshots requested within that range.
+Both use the same loaded operations and quotes, with the respective valuation and snapshot
+lookbacks. The report checks FX for amounts used in the daily series or a requested snapshot.
+It identifies the first date each required rate was unavailable and gives one sample per foreign
+currency on the latest date a nonzero amount was converted. Consumers can inspect the result
+before publishing a replacement history.
+
 ### Rules
 
 1. **Executed only**: an operation counts only when its `state` is `executed`; a pending or
    canceled operation is ignored.
-2. **Full history loaded**: operations are read from `from` minus 20 years through `to` (not just
-   `[from, to]`), so positions, cash and the cumulative `invested` figure are already complete at
-   `from` even when the account's real history starts long before the requested window.
+2. **Opening balances included**: the reporting service reads all retained operations through
+   `to`, and the ordinary service looks back 20 years before `from`. Earlier operations carry
+   their holdings, cash and invested amounts into the first valuation date.
 3. **Positions per instrument** are the [`Holdings`](#holdings) of the executed operations: the sum
    of their signed `quantity`, per `InstrumentKey` (the broker and the id that broker gives the
    instrument), with a position that nets to zero left out. `quantity` is already in executed

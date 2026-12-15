@@ -259,6 +259,44 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
       )
     } yield Fixture(watchlistStorage, settingsStorage, service)
 
+  private def accountRateFixture(
+    operations: List[AccountOperation],
+    ratesFor: AccountId => List[RateTickerConfig],
+    records: List[BrokerInstrument] = Nil,
+    metadata: Map[Ticker, InstrumentInfo] = Map.empty,
+    directory: InstrumentDirectory[IO] = directoryOf(Nil),
+    router: IO[MarketDataSources[IO]] = servingBoth
+  ): IO[Fixture] = {
+    implicit val clock: Clock[IO] = McpFakes.clockAt(now)
+    implicit val logs: Logs[IO, IO] = Logs.const[IO, IO](plainLogging)
+    for {
+      accounts <- AnalyticsFakes.accountStorage(List(tinkoff, ibkr))
+      operationStorage <- AnalyticsFakes.accountOperationStorage(operations)
+      costs <- TaxFakes.transferCostStorage(Map.empty)
+      disposals <- TaxFakes.transferDisposalStorage(Map.empty)
+      overrides <- TaxFakes.transferLotOverrideStorage(Map.empty)
+      watchlist <- MarketDataFakes.watchlistStorage()
+      settings <- MarketDataFakes.tickerSourceStorage()
+      instruments <- MarketDataFakes.brokerInstrumentStorage(records)
+      info <- MarketDataFakes.instrumentStorage(metadata)
+      sources <- router
+      service <- HeldInstrumentsServiceImpl.createForAccountRates[IO, IO](
+        accounts,
+        operationStorage,
+        costs,
+        watchlist,
+        settings,
+        directory,
+        sources,
+        ratesFor,
+        disposals,
+        overrides,
+        instruments,
+        info
+      )
+    } yield Fixture(watchlist, settings, service)
+  }
+
   "HeldInstrumentsServiceImpl" >> {
     "addToWatchlists" >> {
       "held instruments" >> {
@@ -683,6 +721,148 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
 
       "rate tickers" >> {
         val dollars = RateTickerConfig(Set(Currency("USD")))
+
+        "respect each account's independent reporting and tax aliases" >> {
+          val reporting =
+            RateTickerConfig(Set(Currency("USD")), Map(Currency("EUR") -> Ticker("REPORT")))
+          val tax = RateTickerConfig(Set(Currency("USD")), Map(Currency("EUR") -> Ticker("TAX")))
+          val euros = RateTickerConfig(Set(Currency("EUR")))
+          for {
+            f <- accountRateFixture(
+              List(paidIn(tinkoff, "EUR"), paidIn(ibkr, "USD")),
+              id => if (id == tinkoff.id) List(reporting, tax, tax) else List(euros)
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must contain(
+            exactly(
+              rate(tinkoff, "REPORT", "EUR"),
+              rate(tinkoff, "TAX", "EUR"),
+              rate(ibkr, "USDEUR=X", "USD")
+            )
+          )
+        }
+
+        "include retained operation and configured metadata currencies of formerly held instruments" >> {
+          val old = moved(tinkoff, "F2", 4).copy(
+            occurredAt = Instant.parse("2000-01-01T00:00:00Z"),
+            currency = Currency("CHF")
+          )
+          val info = InstrumentInfo(
+            gazprom.ticker,
+            SourceSetting.Yahoo(None),
+            None,
+            "stock",
+            Currency("GBP"),
+            "LSE",
+            "Europe/London",
+            None,
+            created
+          )
+          for {
+            looking <- recording(Nil)
+            (directory, asked) = looking
+            f <- accountRateFixture(
+              List(old),
+              _ => List(dollars),
+              List(gazprom),
+              Map(gazprom.ticker -> info),
+              directory
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+            keys <- asked
+          } yield {
+            items must contain(
+              exactly(
+                rate(tinkoff, "CHFUSD=X", "CHF"),
+                rate(tinkoff, "GBPUSD=X", "GBP"),
+                rate(tinkoff, "RUBUSD=X", "RUB")
+              )
+            )
+            keys must beEmpty
+          }
+        }
+
+        "discover the currency of a closed instrument resolved through the directory" >> {
+          val instrument = gazprom.copy(currency = Currency("GBP"))
+          val operations = List(
+            moved(tinkoff, "F2", 4).copy(currency = Currency("USD")),
+            moved(tinkoff, "F2", -4).copy(currency = Currency("USD"))
+          )
+          for {
+            f <- accountRateFixture(
+              operations,
+              _ => List(dollars),
+              directory = directoryOf(List(instrument))
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must contain(exactly(rate(tinkoff, "GBPUSD=X", "GBP")))
+        }
+
+        "include same-provider metadata recorded under a different origin" >> {
+          val info = InstrumentInfo(
+            gazprom.ticker,
+            SourceSetting.Yahoo(Some(YahooSymbol("GAZP.L"))),
+            None,
+            "stock",
+            Currency("GBP"),
+            "LSE",
+            "Europe/London",
+            None,
+            created
+          )
+          val operations = List(
+            moved(tinkoff, "F2", 4).copy(currency = Currency("USD")),
+            moved(tinkoff, "F2", -4).copy(currency = Currency("USD"))
+          )
+          def watchedRates(router: IO[MarketDataSources[IO]]): IO[List[WatchlistItem]] =
+            for {
+              f <- accountRateFixture(
+                operations,
+                _ => List(dollars),
+                List(gazprom),
+                Map(gazprom.ticker -> info),
+                router = router
+              )
+              _ <- f.service.addToWatchlists
+              items <- f.watchlist.items
+            } yield items
+
+          val expected = rate(tinkoff, "GBPUSD=X", "GBP")
+          for {
+            available <- watchedRates(servingBoth)
+            unavailable <- watchedRates(MarketDataFakes.marketDataSources())
+          } yield {
+            available must contain(expected)
+            unavailable must contain(expected)
+          }
+        }
+
+        "use the configured origin's metadata for held instruments" >> {
+          val info = InstrumentInfo(
+            sber.ticker,
+            SourceSetting.Yahoo(None),
+            None,
+            "stock",
+            Currency("GBP"),
+            "LSE",
+            "Europe/London",
+            None,
+            created
+          )
+          for {
+            f <- accountRateFixture(
+              List(moved(tinkoff, "F1", 1).copy(currency = Currency("USD"))),
+              _ => List(dollars),
+              metadata = Map(sber.ticker -> info),
+              directory = directoryOf(List(sber))
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must contain(rate(tinkoff, "GBPUSD=X", "GBP"))
+        }
 
         "are added for each currency the executed operations are in, enabled, with a note naming it" >> {
           val operations = List(paidIn(tinkoff, "EUR"), paidIn(tinkoff, "USDT"))
