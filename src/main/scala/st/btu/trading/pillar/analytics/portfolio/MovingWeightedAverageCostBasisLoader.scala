@@ -1,0 +1,135 @@
+package st.btu.trading.pillar.analytics.portfolio
+
+import cats.MonadThrow
+import cats.syntax.flatMap.*
+import cats.syntax.functor.*
+import cats.syntax.traverse.*
+import st.btu.trading.pillar.analytics.FxRates
+import st.btu.trading.pillar.gateways.MarketDataSources
+import st.btu.trading.pillar.models.domain.{AccountId, AccountOperation, Currency, InstrumentKey}
+import st.btu.trading.pillar.models.market.Ticker
+import st.btu.trading.pillar.storages.*
+import st.btu.trading.pillar.tax.MovingWeightedAverageCostBasis
+import st.btu.trading.pillar.strategy.indicators.Indicators.divide
+
+import java.time.LocalDate
+
+/** Loads the retained inputs and historical exchange rates for snapshot cost basis. */
+final class MovingWeightedAverageCostBasisLoader[F[_]] private (
+  allocations: CorporateActionAllocationStorage[F],
+  transferCosts: TransferCostStorage[F],
+  transferLotOverrides: TransferLotOverrideStorage[F],
+  transferDisposals: TransferDisposalStorage[F],
+  sources: MarketDataSources[F],
+  priceHistory: PriceHistoryStorage.WithPrecedingBar[F],
+  fxTickers: Map[Currency, Ticker],
+  onUnavailable: Option[(AccountId, Throwable) => F[Unit]]
+)(implicit F: MonadThrow[F]) {
+
+  private[portfolio] def load(
+    accountId: AccountId,
+    operations: List[AccountOperation],
+    currenciesOf: Map[InstrumentKey, Currency],
+    through: LocalDate,
+    dates: Set[LocalDate],
+    futures: Set[InstrumentKey]
+  ): F[Map[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]] =
+    if (dates.isEmpty || operations.isEmpty) F.pure(Map.empty)
+    else
+      F.handleErrorWith(loadInputs(accountId, operations, currenciesOf, through, dates, futures)) {
+        error =>
+          val diagnostic = onUnavailable.fold(F.unit)(callback =>
+            F.handleErrorWith(callback(accountId, error))(_ => F.unit)
+          )
+          diagnostic.as(Map.empty)
+      }
+
+  private def loadInputs(
+    accountId: AccountId,
+    operations: List[AccountOperation],
+    currenciesOf: Map[InstrumentKey, Currency],
+    through: LocalDate,
+    dates: Set[LocalDate],
+    futures: Set[InstrumentKey]
+  ): F[Map[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]] =
+    for {
+      allocation <- allocations.byAccount(accountId)
+      costs <- transferCosts.byAccount(accountId)
+      overrides <- transferLotOverrides.byAccount(accountId)
+      disposals <- transferDisposals.byAccount(accountId)
+      acquisitionDates = costs.flatMap(_.acquiredOn) ++ overrides.flatMap(
+        _.lots.toList.map(_.acquiredOn)
+      )
+      from = (operations.map(_.occurredOn) ++ acquisitionDates).min
+      currencies = (operations.map(_.currency) ++ costs.map(_.currency) ++
+        overrides.flatMap(_.lots.toList.map(_.currency)) ++ disposals.map(
+          _.currency
+        ) ++ currenciesOf.values).toSet - MovingWeightedAverageCostBasisLoader.FxPivotCurrency
+      bars <- currencies.toVector
+        .traverse { ccy =>
+          val ticker =
+            FxRates.rateTicker(ccy, MovingWeightedAverageCostBasisLoader.FxPivotCurrency, fxTickers)
+          for {
+            source <- MarketDataSources.sourceOf(sources, ticker)
+            values <- priceHistory.barsWithPrecedingBar(ticker, source, from, through)
+          } yield ccy -> values.toVector.sortBy(_.date.toEpochDay)
+        }
+        .map(_.toMap)
+      quote = (ccy: Currency, date: LocalDate) =>
+        if (ccy == MovingWeightedAverageCostBasisLoader.FxPivotCurrency) Some(BigDecimal(1))
+        else bars.get(ccy).flatMap(FxRates.closeOnOrBefore(_, date)).filter(_.signum > 0)
+      rate = (source: Currency, target: Currency, date: LocalDate) =>
+        if (source == target) Some(BigDecimal(1))
+        else
+          for {
+            from <- quote(source, date)
+            to <- quote(target, date)
+          } yield divide(from, to)
+      result <- F.fromEither(
+        MovingWeightedAverageCostBasis.replay(
+          operations,
+          currenciesOf.get,
+          rate,
+          through,
+          dates,
+          allocation,
+          costs,
+          overrides,
+          disposals,
+          futures
+        )
+      )
+    } yield result.positions
+}
+
+object MovingWeightedAverageCostBasisLoader {
+
+  /** The pivot currency used to derive historical cross rates. */
+  val FxPivotCurrency: Currency = Currency("USD")
+
+  /** Creates a loader from the operator's cost inputs and configured historical prices.
+    *
+    * `fxTickers` maps a currency to its rate ticker against [[FxPivotCurrency]], overriding the
+    * conventional currency pair. Cross rates use the latest retained USD quotes if positive.
+    */
+  def create[F[_]: MonadThrow](
+    allocations: CorporateActionAllocationStorage[F],
+    transferCosts: TransferCostStorage[F],
+    transferLotOverrides: TransferLotOverrideStorage[F],
+    transferDisposals: TransferDisposalStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithPrecedingBar[F],
+    fxTickers: Map[Currency, Ticker],
+    onUnavailable: Option[(AccountId, Throwable) => F[Unit]] = None
+  ): MovingWeightedAverageCostBasisLoader[F] =
+    new MovingWeightedAverageCostBasisLoader(
+      allocations,
+      transferCosts,
+      transferLotOverrides,
+      transferDisposals,
+      sources,
+      priceHistory,
+      fxTickers,
+      onUnavailable
+    )
+}

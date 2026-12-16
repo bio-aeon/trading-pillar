@@ -3,8 +3,8 @@ package st.btu.trading.pillar.services.commands
 import cats.effect.IO
 import cats.effect.testing.specs2.CatsEffect
 import org.specs2.mutable.Specification
-import st.btu.trading.pillar.analytics.portfolio.{FutureExposure, PositionSnapshot, PositionValue}
-import st.btu.trading.pillar.models.domain.{AccountId, Currency}
+import st.btu.trading.pillar.analytics.portfolio.*
+import st.btu.trading.pillar.models.domain.{AccountId, Currency, InstrumentKey}
 import st.btu.trading.pillar.models.market.Ticker
 import st.btu.trading.pillar.models.tg.ChatId
 import st.btu.trading.pillar.testkit.{AnalyticsFakes, Fakes}
@@ -68,8 +68,76 @@ class PositionsHandlerSpec extends Specification with CatsEffect {
     } yield messages.head.message
   }
 
+  private def replyWithCostBasis(
+    snapshot: PositionSnapshot,
+    basis: Map[InstrumentKey, BigDecimal]
+  ): IO[String] = {
+    val valuations = new PortfolioValuationService.CostBasisReporting[IO] {
+      def dailySeries(accountId: AccountId, from: LocalDate, to: LocalDate): IO[ValuationSeries] =
+        IO.raiseError(new UnsupportedOperationException)
+      def positionsAsOf(accountId: AccountId, date: LocalDate): IO[PositionSnapshot] =
+        IO.raiseError(new UnsupportedOperationException)
+      def report(
+        accountId: AccountId,
+        from: LocalDate,
+        to: LocalDate,
+        snapshotDates: Set[LocalDate]
+      ): IO[PortfolioValuationReport] =
+        IO.raiseError(new UnsupportedOperationException)
+      def reportWithCostBasis(
+        accountId: AccountId,
+        from: LocalDate,
+        to: LocalDate,
+        snapshotDates: Set[LocalDate]
+      ): IO[PortfolioValuationReportWithCostBasis] =
+        IO.raiseError(new UnsupportedOperationException)
+      def positionsWithCostBasis(
+        accountId: AccountId,
+        date: LocalDate
+      ): IO[PositionSnapshotWithCostBasis] =
+        IO.pure(PositionSnapshotWithCostBasis(snapshot, basis))
+    }
+    for {
+      gateway <- Fakes.tgGateway()
+      _ <- PositionsHandler.withCostBasis[IO](gateway, valuations, accountId).handle(chatId, Nil)
+      messages <- gateway.sentMessages
+    } yield messages.head.message
+  }
+
   "PositionsHandler" >> {
     "handle" >> {
+
+      "shows cost basis in the holding currency even without a market price" >> {
+        val holding = position("F1", Some("AAA"), 2, None, None, None)
+          .copy(currency = Some(Currency("USD")))
+        val snapshot = PositionSnapshot(today, rub, Vector(holding), 0, 0, 0, 1)
+        replyWithCostBasis(snapshot, Map(holding.instrument -> BigDecimal("0.00000823")))
+          .map(_ must contain("Moving weighted-average cost basis\nAAA: 0.00000823 USD per unit"))
+      }
+
+      "keeps all position rows, cash and total when cost bases exceed the reply limit" >> {
+        val holdings = (1 to 50).map { n =>
+          position(
+            s"F$n",
+            Some(s"LONGHOLDINGTICKER$n"),
+            2,
+            Some(BigDecimal(50)),
+            Some(BigDecimal(100)),
+            None
+          )
+        }.toVector
+        val snapshot = PositionSnapshot(today, rub, holdings, 200, 5200, 0, 0)
+        val basis = holdings.map(_.instrument -> BigDecimal(40)).toMap
+        replyWithCostBasis(snapshot, basis).map { message =>
+          (1 to 50).forall(n =>
+            message.contains(s"LONGHOLDINGTICKER$n 2 @ 50.00 = 100.00")
+          ) must beTrue
+          message must contain("Cash: 200.00\nTotal: 5200.00")
+          message must contain("Moving weighted-average cost basis")
+          message must not(contain("LONGHOLDINGTICKER50: 40.00 RUB per unit"))
+          message.length must be_<=(CommandReply.MaxLength)
+        }
+      }
 
       "shows the close date beside a holding's price" >> {
         val holding =

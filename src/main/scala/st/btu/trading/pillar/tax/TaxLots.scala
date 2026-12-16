@@ -3,13 +3,14 @@ package st.btu.trading.pillar.tax
 import cats.data.NonEmptyList
 import cats.syntax.traverse.*
 import st.btu.trading.pillar.analytics.Proportions
+import st.btu.trading.pillar.analytics.portfolio.Holdings
 import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.market.Ticker
 import st.btu.trading.pillar.strategy.indicators.Indicators.divide
 import st.btu.trading.pillar.tax.Costs.{over, perUnit, plus, times}
 
 import java.math.BigDecimal as JBigDecimal
-import java.time.LocalDate
+import java.time.{LocalDate, ZoneOffset}
 import java.time.temporal.ChronoUnit
 import scala.math.BigDecimal.RoundingMode
 
@@ -119,28 +120,122 @@ object TaxLots {
     transferDisposals: List[TransferDisposal],
     transferLots: Map[OperationRef, TransferLotApplication]
   ): LotLedger = {
+    val basis = Basis.Fifo
     val fold =
-      new Fold(
-        FeePools.of(ordered),
-        tickerOf,
-        allocations,
-        transferCosts.map(cost => cost.ref -> cost).toMap,
-        transferDisposals.map(disposal => disposal.ref -> disposal).toMap,
-        transferLots
-      )
-    val end = steps.foldLeft(State.empty)(fold(_, _))
+      replayFold(ordered, allocations, transferCosts, transferDisposals, transferLots, basis)
+    val end = steps.foldLeft(State.empty(basis))(fold(_, _))
 
     LotLedger(
-      end.open,
-      end.realized.reverse.sortBy(rg => (rg.sellDate.toEpochDay, rg.instrument)),
+      end.open.view.mapValues(_.map(_.taxLot)).toMap,
+      end.realized.reverse
+        .map(_.taxGain(tickerOf))
+        .sortBy(rg => (rg.sellDate.toEpochDay, rg.instrument)),
       end.unmatched.filter { case (_, quantity) => quantity > Zero }
     )
   }
 
+  private[tax] def movingWeightedAverage(
+    operations: List[AccountOperation],
+    currencyOf: InstrumentKey => Option[Currency],
+    fxRate: (Currency, Currency, LocalDate) => Option[BigDecimal],
+    through: LocalDate,
+    snapshotDates: Set[LocalDate],
+    allocations: List[CorporateActionAllocation],
+    transferCosts: List[TransferCost],
+    transferLotOverrides: List[TransferLotOverride],
+    transferDisposals: List[TransferDisposal],
+    futures: Set[InstrumentKey]
+  ): Either[TransferLotOverrideError, MovingWeightedAverageCostBasis.Report] = {
+    val ordered = orderedEntries(operations.filterNot(_.occurredOn.isAfter(through)), futures)
+    val steps = stepsOf(ordered)
+    val (completed, pending) = transferLotOverrides.partition(
+      _.members.forall(member =>
+        !LocalDate.ofInstant(member.occurredAt, ZoneOffset.UTC).isAfter(through)
+      )
+    )
+    val deferred = pending.iterator
+      .flatMap(_.members.toList)
+      .map { member =>
+        member.ref -> TransferLotApplication.EarlierMember
+      }
+      .toMap
+    val basis = Basis.Moving(currencyOf, fxRate)
+    reviewedTransfers(steps.toVector, completed).map { transfers =>
+      val fold = replayFold(
+        ordered,
+        allocations,
+        transferCosts,
+        transferDisposals,
+        deferred ++ transfers,
+        basis
+      )
+      val dates = snapshotDates.toList.filterNot(_.isAfter(through)).sortBy(_.toEpochDay)
+      val checkpoints = dates.foldLeft(
+        Checkpoints(steps, ordered, State.empty(basis), Map.empty, Map.empty)
+      )((before, date) => before.advance(date, fold, currencyOf))
+      val end = checkpoints.steps.foldLeft(checkpoints.state)(fold(_, _))
+      val sales = end.realized.reverse
+        .filterNot(_.date.isAfter(through))
+        .sortBy(sale => (sale.date.toEpochDay, sale.instrument))
+        .map(sale => sale.movingDisposal(basis, currencyOf(sale.instrument)))
+      MovingWeightedAverageCostBasis.Report(checkpoints.positions, sales, end.unallocatedDisposals)
+    }
+  }
+
+  private final case class Checkpoints(
+    steps: List[Step],
+    entries: List[OnInstrument],
+    state: State,
+    held: Map[InstrumentKey, BigDecimal],
+    positions: Map[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]
+  ) {
+    def advance(
+      date: LocalDate,
+      fold: Fold,
+      currencyOf: InstrumentKey => Option[Currency]
+    ): Checkpoints = {
+      val (due, later) = steps.span(step => !step.occursOn.isAfter(date))
+      val (executed, future) = entries.span(entry => !entry.operation.occurredOn.isAfter(date))
+      val asOf = due.foldLeft(state)(fold(_, _))
+      val holdings = Holdings.after(held, executed.map(_.operation))
+      val open = holdings.iterator
+        .filter(_._2.signum > 0)
+        .flatMap { case (instrument, quantity) =>
+          currencyOf(instrument).map { currency =>
+            val cost = asOf
+              .lotsOf(instrument)
+              .headOption
+              .filter(_.quantity == quantity)
+              .flatMap(_.unitCost.valueIn(currency))
+            instrument -> MovingWeightedAverageCostBasis.Position(quantity, cost, currency)
+          }
+        }
+        .toMap
+      Checkpoints(later, future, asOf, holdings, positions.updated(date, open))
+    }
+  }
+
+  private def replayFold(
+    ordered: List[OnInstrument],
+    allocations: List[CorporateActionAllocation],
+    transferCosts: List[TransferCost],
+    transferDisposals: List[TransferDisposal],
+    transferLots: Map[OperationRef, TransferLotApplication],
+    basis: Basis
+  ): Fold =
+    new Fold(
+      FeePools.of(ordered),
+      allocations,
+      transferCosts.map(cost => cost.ref -> cost).toMap,
+      transferDisposals.map(disposal => disposal.ref -> disposal).toMap,
+      transferLots,
+      basis
+    )
+
   // An executed operation with the instrument it names.
   private final case class OnInstrument(instrument: InstrumentKey, operation: AccountOperation)
 
-  private final case class Consumed(lot: Lot, quantity: BigDecimal)
+  private final case class Consumed(lot: ReplayLot, quantity: BigDecimal)
 
   // What the fold applies at one point of the chronology.
   private enum Step {
@@ -150,6 +245,11 @@ object TaxLots {
 
     // The operations of one group, dated by the first of them.
     case Group(date: LocalDate, legs: List[OnInstrument])
+
+    def occursOn: LocalDate = this match {
+      case Single(entry) => entry.operation.occurredOn
+      case Group(date, _) => date
+    }
   }
 
   private final case class TransferStep(entry: OnInstrument, index: Int)
@@ -276,28 +376,194 @@ object TaxLots {
     steps.reverse
   }
 
+  private enum Basis {
+    case Fifo
+    case Moving(
+      currencyOf: InstrumentKey => Option[Currency],
+      fxRate: (Currency, Currency, LocalDate) => Option[BigDecimal]
+    )
+
+    def recorded(
+      amounts: Map[Currency, BigDecimal],
+      date: LocalDate,
+      instrument: InstrumentKey
+    ): ReplayCost = this match {
+      case Fifo => ReplayCost(Some(amounts))
+      case Moving(currencyOf, _) =>
+        val converted = for {
+          currency <- currencyOf(instrument)
+          total <- amounts.iterator.foldLeft(Option(Zero)) { case (sum, (source, amount)) =>
+            for {
+              previous <- sum
+              value <- comparedAmount(amount, source, currency, date)
+            } yield previous + value
+          }
+        } yield Costs.in(currency, total)
+        ReplayCost(converted)
+    }
+
+    def missing: ReplayCost = this match {
+      case Fifo => ReplayCost.Free
+      case _: Moving => ReplayCost.Unknown
+    }
+
+    def recorded(
+      amounts: Option[Map[Currency, BigDecimal]],
+      date: LocalDate,
+      instrument: InstrumentKey
+    ): ReplayCost = amounts.fold(missing)(recorded(_, date, instrument))
+
+    def carried(cost: ReplayCost, date: LocalDate, instrument: InstrumentKey): ReplayCost =
+      recorded(cost.amounts, date, instrument)
+
+    def comparedAmount(
+      amount: BigDecimal,
+      source: Currency,
+      target: Currency,
+      date: LocalDate
+    ): Option[BigDecimal] = this match {
+      case Fifo => Some(amount)
+      case Moving(_, fxRate) =>
+        if (source == target || amount.signum == 0) Some(amount)
+        else fxRate(source, target, date).filter(_.signum > 0).map(amount * _)
+    }
+  }
+
+  private final case class ReplayCost(amounts: Option[Map[Currency, BigDecimal]]) {
+    def plus(other: ReplayCost): ReplayCost =
+      ReplayCost(for {
+        left <- amounts
+        right <- other.amounts
+      } yield left.plus(right))
+
+    def times(factor: BigDecimal): ReplayCost =
+      if (factor.signum == 0) ReplayCost.Free else ReplayCost(amounts.map(_.times(factor)))
+
+    def over(divisor: BigDecimal): ReplayCost = ReplayCost(amounts.map(_.over(divisor)))
+
+    def perUnit(quantity: BigDecimal): ReplayCost = ReplayCost(amounts.map(_.perUnit(quantity)))
+
+    def valueIn(currency: Currency): Option[BigDecimal] =
+      amounts.map(_.getOrElse(currency, Zero))
+
+    def taxAmounts: Map[Currency, BigDecimal] = amounts.getOrElse(Costs.Free)
+  }
+
+  private object ReplayCost {
+    val Free: ReplayCost = ReplayCost(Some(Costs.Free))
+    val Unknown: ReplayCost = ReplayCost(None)
+  }
+
+  private final case class ReplayLot(
+    instrument: InstrumentKey,
+    quantity: BigDecimal,
+    unitCost: ReplayCost,
+    acquiredOn: LocalDate
+  ) {
+    def taxLot: Lot = Lot(instrument, quantity, unitCost.taxAmounts, acquiredOn)
+  }
+
+  private final case class Sale(
+    ref: OperationRef,
+    instrument: InstrumentKey,
+    date: LocalDate,
+    quantity: BigDecimal,
+    matchedQuantity: BigDecimal,
+    proceedsCurrency: Currency,
+    proceeds: BigDecimal,
+    otherFees: Map[Currency, BigDecimal],
+    cost: ReplayCost,
+    holdingDays: Long
+  ) {
+    def taxGain(tickerOf: InstrumentKey => Option[Ticker]): RealizedGain =
+      RealizedGain(
+        instrument,
+        tickerOf(instrument),
+        date,
+        matchedQuantity,
+        proceedsCurrency,
+        proceeds,
+        cost.taxAmounts.plus(otherFees),
+        holdingDays
+      )
+
+    def movingDisposal(
+      basis: Basis,
+      currency: Option[Currency]
+    ): MovingWeightedAverageCostBasis.Disposal = {
+      val gross = basis.recorded(Costs.in(proceedsCurrency, proceeds), date, instrument)
+      val fees = basis.recorded(otherFees, date, instrument)
+      val net = currency.flatMap { ccy =>
+        for {
+          received <- gross.valueIn(ccy)
+          charged <- fees.valueIn(ccy)
+        } yield received - charged
+      }
+      MovingWeightedAverageCostBasis.Disposal(
+        ref,
+        instrument,
+        date,
+        currency,
+        quantity,
+        matchedQuantity,
+        currency.filter(_ => matchedQuantity.signum > 0).flatMap(cost.valueIn),
+        net
+      )
+    }
+  }
+
   // What the fold has made of the operations so far. `open` has no entry for an instrument without
   // open lots, each instrument's lots are oldest first, and `realized` is newest first.
   private final case class State(
-    open: Map[InstrumentKey, List[Lot]],
-    realized: List[RealizedGain],
-    unmatched: Map[InstrumentKey, BigDecimal]
+    open: Map[InstrumentKey, List[ReplayLot]],
+    realized: List[Sale],
+    unmatched: Map[InstrumentKey, BigDecimal],
+    basis: Basis,
+    unallocatedDisposals: Set[OperationRef]
   ) {
 
-    def lotsOf(instrument: InstrumentKey): List[Lot] = open.getOrElse(instrument, Nil)
+    def lotsOf(instrument: InstrumentKey): List[ReplayLot] = open.getOrElse(instrument, Nil)
 
     // A lot of no units, such as a buy that executed none, is not a lot. A lot carried over from
     // another one can be older than the lots already open, and goes before the later ones.
-    def withLot(lot: Lot): State =
-      if (lot.quantity.signum > 0) {
-        val (older, newer) = lotsOf(lot.instrument).span(!_.acquiredOn.isAfter(lot.acquiredOn))
-        withLots(lot.instrument, older ::: (lot :: newer))
-      } else this
+    def withLot(lot: ReplayLot): State =
+      if (lot.quantity.signum <= 0) this
+      else
+        basis match {
+          case Basis.Fifo =>
+            val (older, newer) = lotsOf(lot.instrument).span(!_.acquiredOn.isAfter(lot.acquiredOn))
+            withLots(lot.instrument, older ::: (lot :: newer))
+          case _: Basis.Moving => withPooledLot(lot)
+        }
 
-    def withLots(instrument: InstrumentKey, lots: List[Lot]): State =
+    private def withPooledLot(lot: ReplayLot): State = {
+      val outstanding = unmatched.getOrElse(lot.instrument, Zero)
+      val covered = outstanding.min(lot.quantity)
+      val remaining = outstanding - covered
+      val updated =
+        if (remaining.signum == 0) unmatched - lot.instrument
+        else unmatched.updated(lot.instrument, remaining)
+      val afterCover = copy(unmatched = updated)
+      val opened = lot.copy(quantity = lot.quantity - covered)
+      if (opened.quantity.signum == 0) afterCover
+      else {
+        val pooled = lotsOf(lot.instrument).headOption.fold(opened) { previous =>
+          val quantity = previous.quantity + opened.quantity
+          val cost =
+            previous.unitCost.times(previous.quantity).plus(opened.unitCost.times(opened.quantity))
+          previous.copy(quantity = quantity, unitCost = cost.perUnit(quantity))
+        }
+        afterCover.withLots(lot.instrument, List(pooled))
+      }
+    }
+
+    def withLots(instrument: InstrumentKey, lots: List[ReplayLot]): State =
       copy(open = if (lots.isEmpty) open - instrument else open.updated(instrument, lots))
 
-    def withRealized(gain: RealizedGain): State = copy(realized = gain :: realized)
+    def withRealized(sale: Sale): State = copy(realized = sale :: realized)
+
+    def withUnallocatedDisposal(ref: OperationRef): State =
+      copy(unallocatedDisposals = unallocatedDisposals + ref)
 
     // Takes `quantity` units from the oldest open lots of `instrument`. Whatever the lots cannot
     // cover is added to the unmatched units of the instrument.
@@ -316,7 +582,7 @@ object TaxLots {
   }
 
   private object State {
-    val empty: State = State(Map.empty, Nil, Map.empty)
+    def empty(basis: Basis): State = State(Map.empty, Nil, Map.empty, basis, Set.empty)
   }
 
   // The fees and the trades that share a fee: those of one instrument on one day.
@@ -394,11 +660,7 @@ object TaxLots {
   }
 
   // A part of what a conversion gave up: `units` of one lot, or of the units no lot covered.
-  private final case class Piece(
-    units: BigDecimal,
-    acquiredOn: LocalDate,
-    cost: Map[Currency, BigDecimal]
-  )
+  private final case class Piece(units: BigDecimal, acquiredOn: LocalDate, cost: ReplayCost)
 
   // A leg of a conversion that received units, and its share of the cost of what was given up.
   private final case class Received(leg: OnInstrument, costShare: BigDecimal)
@@ -408,7 +670,7 @@ object TaxLots {
   private final case class Terms(
     date: LocalDate,
     cashCurrency: Option[Currency],
-    disposed: BigDecimal,
+    disposed: Option[BigDecimal],
     received: List[Received]
   )
 
@@ -419,11 +681,11 @@ object TaxLots {
 
   private final class Fold(
     fees: FeePools,
-    tickerOf: InstrumentKey => Option[Ticker],
     allocations: List[CorporateActionAllocation],
     transferCosts: Map[OperationRef, TransferCost],
     transferDisposals: Map[OperationRef, TransferDisposal],
-    transferLots: Map[OperationRef, TransferLotApplication]
+    transferLots: Map[OperationRef, TransferLotApplication],
+    basis: Basis
   ) {
 
     def apply(state: State, step: Step): State =
@@ -439,14 +701,18 @@ object TaxLots {
       op.kind match {
         case OperationKind.Buy =>
           val cost = Costs.in(op.currency, op.amount.abs).plus(fees.buyShares(entry))
-          state.withLot(Lot(instrument, op.quantity, cost.perUnit(op.quantity), date))
+          val unitCost = basis.recorded(cost, date, instrument).perUnit(op.quantity)
+          state.withLot(ReplayLot(instrument, op.quantity, unitCost, date))
         case OperationKind.SecurityIn =>
           transferLots.get(op.ref) match {
             case Some(TransferLotApplication.EarlierMember) => state
             case Some(TransferLotApplication.Open(lots)) =>
               lots.foldLeft(state) { (current, lot) =>
-                val unitCost = Costs.in(lot.currency, lot.cost).perUnit(lot.quantity)
-                current.withLot(Lot(instrument, lot.quantity, unitCost, lot.acquiredOn))
+                val cost =
+                  basis.recorded(Costs.in(lot.currency, lot.cost), lot.acquiredOn, instrument)
+                current.withLot(
+                  ReplayLot(instrument, lot.quantity, cost.perUnit(lot.quantity), lot.acquiredOn)
+                )
               }
             case None => state.withLot(transferredIn(entry))
           }
@@ -479,10 +745,10 @@ object TaxLots {
           split(state, instrument, op.quantity, date)
         case OperationKind.StockDividend | OperationKind.Reward =>
           if (op.quantity.signum < 0) state.consume(instrument, op.quantity.abs)._2
-          else
-            state.withLot(
-              Lot(instrument, op.quantity, Costs.in(op.currency, op.price.getOrElse(Zero)), date)
-            )
+          else {
+            val cost = basis.recorded(op.price.map(Costs.in(op.currency, _)), date, instrument)
+            state.withLot(ReplayLot(instrument, op.quantity, cost, date))
+          }
         case OperationKind.Conversion | OperationKind.Spinoff =>
           together(state, date, List(entry))
         case OperationKind.Deposit | OperationKind.Withdrawal | OperationKind.Dividend |
@@ -502,39 +768,37 @@ object TaxLots {
       extraCost: Map[Currency, BigDecimal]
     ): State = {
       val instrument = entry.instrument
-      val (consumed, remaining) = state.consume(instrument, entry.operation.quantity.abs)
+      val quantity = entry.operation.quantity.abs
+      val (consumed, remaining) = state.consume(instrument, quantity)
       val matchedQty = consumed.iterator.map(_.quantity).sum
       remaining.withRealized(
-        RealizedGain(
+        Sale(
+          entry.operation.ref,
           instrument,
-          tickerOf(instrument),
           date,
+          quantity,
           matchedQty,
           currency,
           proceeds,
-          costOf(consumed).plus(extraCost),
+          extraCost,
+          costOf(consumed),
           holdingDaysOf(consumed, date, matchedQty)
         )
       )
     }
 
-    private def transferredIn(entry: OnInstrument): Lot = {
+    private def transferredIn(entry: OnInstrument): ReplayLot = {
       val op = entry.operation
       transferCosts.get(op.ref) match {
         case Some(entered) =>
-          Lot(
-            entry.instrument,
-            op.quantity,
-            Costs.in(entered.currency, entered.cost).perUnit(op.quantity),
-            entered.acquiredOn.getOrElse(op.occurredOn)
-          )
+          val date = entered.acquiredOn.getOrElse(op.occurredOn)
+          val cost =
+            basis.recorded(Costs.in(entered.currency, entered.cost), date, entry.instrument)
+          ReplayLot(entry.instrument, op.quantity, cost.perUnit(op.quantity), date)
         case None =>
-          Lot(
-            entry.instrument,
-            op.quantity,
-            Costs.in(op.currency, op.price.getOrElse(Zero)),
-            op.occurredOn
-          )
+          val cost =
+            basis.recorded(op.price.map(Costs.in(op.currency, _)), op.occurredOn, entry.instrument)
+          ReplayLot(entry.instrument, op.quantity, cost, op.occurredOn)
       }
     }
 
@@ -552,7 +816,7 @@ object TaxLots {
       val held = lots.iterator.map(_.quantity).sum
       val after = held + quantity
       if (held.signum == 0 && quantity.signum > 0)
-        state.withLot(Lot(instrument, quantity, Costs.Free, date))
+        state.withLot(ReplayLot(instrument, quantity, basis.missing, date))
       else if (after <= Zero) state.consume(instrument, quantity.abs)._2
       else
         state.withLots(
@@ -582,14 +846,34 @@ object TaxLots {
       val gaveUp = legs.filter(_.operation.quantity.signum < 0)
       val received = legs.filter(_.operation.quantity.signum > 0)
       val cash = legs.iterator.map(_.operation.amount).sum
-      val valueReceived = received.iterator.flatMap(valueOf).sum
+      val cashCurrency = legs.find(_.operation.amount.signum != 0).map(_.operation.currency)
+      val denomination = cashCurrency.getOrElse(legs.head.operation.currency)
+      def compared(leg: OnInstrument): Option[BigDecimal] =
+        valueOf(leg).flatMap(basis.comparedAmount(_, leg.operation.currency, denomination, date))
+
+      val incoming = received.map(compared)
+      val outgoing = gaveUp.map(compared)
+      val allocated = basis match {
+        case Basis.Fifo => true
+        case _: Basis.Moving =>
+          val originalIn = received.map(valueOf)
+          val originalOut = gaveUp.map(valueOf)
+          val needsIncomingValues = usesValueShares(originalIn) && received.sizeCompare(1) > 0
+          val needsOutgoingValues =
+            originalOut.forall(_.exists(_.signum > 0)) && gaveUp.sizeCompare(1) > 0
+          val cashShareKnown = cash.signum <= 0 || incoming.forall(_.exists(_.signum >= 0))
+          cashShareKnown && (!needsIncomingValues || incoming.forall(_.isDefined)) &&
+          (!needsOutgoingValues || outgoing.forall(_.isDefined))
+      }
       val terms = Terms(
         date,
-        legs.find(_.operation.amount.signum != 0).map(_.operation.currency),
-        if (received.isEmpty) BigDecimal(1)
-        else if (cash.signum > 0) divide(cash, cash + valueReceived)
-        else Zero,
-        received.zip(sharesOf(received)).map { case (leg, share) => Received(leg, share) }
+        cashCurrency,
+        Option.when(allocated) {
+          if (received.isEmpty) BigDecimal(1)
+          else if (cash.signum > 0) divide(cash, cash + incoming.flatten.sum)
+          else Zero
+        },
+        received.zip(sharesOf(received, incoming)).map { case (leg, share) => Received(leg, share) }
       )
       val proceeds = cash.max(Zero)
       val paid = (-cash).max(Zero)
@@ -601,7 +885,7 @@ object TaxLots {
           terms
         )
       else {
-        val weights = outLegWeights(gaveUp)
+        val weights = outLegWeights(gaveUp, outgoing)
         val unitsReceived =
           received.map(leg => Proportions.apportion(leg.operation.quantity, weights))
         val portions = gaveUp.indices.toList
@@ -631,7 +915,13 @@ object TaxLots {
       val matched = consumed.iterator.map(_.quantity).sum
       val pieces =
         consumed.map(c => Piece(c.quantity, c.lot.acquiredOn, c.lot.unitCost.times(c.quantity))) ++
-          Option.when(units > matched)(Piece(units - matched, terms.date, Costs.Free))
+          Option.when(units > matched)(
+            Piece(
+              units - matched,
+              terms.date,
+              if (from.isDefined) basis.missing else ReplayCost.Free
+            )
+          )
       val pieceUnits = pieces.map(_.units)
       val paidByPiece = Proportions.apportion(portion.paid, pieceUnits)
       val lots = for {
@@ -640,15 +930,34 @@ object TaxLots {
           pieces.zip(Proportions.apportion(unitsReceived, pieceUnits)).zip(paidByPiece)
         if quantity.signum > 0
       } yield {
-        val charged = terms.cashCurrency.fold(Costs.Free)(Costs.in(_, paid))
-        val cost =
-          piece.cost.times(BigDecimal(1) - terms.disposed).plus(charged).times(received.costShare)
-        Lot(received.leg.instrument, quantity, cost.over(quantity), piece.acquiredOn)
+        val instrument = received.leg.instrument
+        val cost = terms.disposed.fold(ReplayCost.Unknown) { fraction =>
+          if (received.costShare.signum == 0) ReplayCost.Free
+          else {
+            val retained =
+              basis.carried(piece.cost.times(BigDecimal(1) - fraction), terms.date, instrument)
+            val charged = basis.recorded(
+              terms.cashCurrency.fold(Costs.Free)(Costs.in(_, paid)),
+              terms.date,
+              instrument
+            )
+            retained.plus(charged).times(received.costShare)
+          }
+        }
+        ReplayLot(instrument, quantity, cost.over(quantity), piece.acquiredOn)
       }
-      val sale = from
-        .filter(_ => terms.disposed.signum > 0)
-        .map(realizedFrom(_, portion.cash, consumed, matched, terms))
-      lots.foldLeft(sale.fold(remaining)(remaining.withRealized))(_.withLot(_))
+      val afterSale = from.fold(remaining) { leg =>
+        terms.disposed match {
+          case Some(fraction) if fraction.signum > 0 =>
+            remaining.withRealized(
+              realizedFrom(leg, portion.cash, consumed, matched, terms, fraction)
+            )
+          case None if portion.cash.signum > 0 =>
+            remaining.withUnallocatedDisposal(leg.operation.ref)
+          case Some(_) | None => remaining
+        }
+      }
+      lots.foldLeft(afterSale)(_.withLot(_))
     }
 
     // The sale of the share of the consumed lots that the cash pays for.
@@ -657,16 +966,19 @@ object TaxLots {
       proceeds: BigDecimal,
       consumed: List[Consumed],
       matched: BigDecimal,
-      terms: Terms
-    ): RealizedGain =
-      RealizedGain(
+      terms: Terms,
+      fraction: BigDecimal
+    ): Sale =
+      Sale(
+        leg.operation.ref,
         leg.instrument,
-        tickerOf(leg.instrument),
         terms.date,
-        terms.disposed * matched,
+        fraction * leg.operation.quantity.abs,
+        fraction * matched,
         terms.cashCurrency.getOrElse(leg.operation.currency),
         proceeds,
-        costOf(consumed).times(terms.disposed),
+        Costs.Free,
+        costOf(consumed).times(fraction),
         holdingDaysOf(consumed, terms.date, matched)
       )
 
@@ -686,66 +998,82 @@ object TaxLots {
       parent.filter(afterWithdrawals.lotsOf(_).nonEmpty) match {
         case Some(instrument) =>
           val parentLots = afterWithdrawals.lotsOf(instrument)
-          val fractions = allocatedFractions(children)
+          val entered = children.map(allocationOf)
+          val fractions = allocatedFractions(entered.map(_.getOrElse(Zero)))
           val parentUnits = parentLots.map(_.quantity)
-          val lots = children.zip(fractions).flatMap { case (child, fraction) =>
-            parentLots
-              .zip(Proportions.apportion(child.operation.quantity, parentUnits))
-              .collect {
-                case (lot, quantity) if quantity.signum > 0 =>
-                  val cost = lot.unitCost.times(fraction * lot.quantity)
-                  Lot(child.instrument, quantity, cost.over(quantity), lot.acquiredOn)
-              }
-          }
+          val lots =
+            children.zip(fractions).zip(entered).flatMap { case ((child, fraction), specified) =>
+              parentLots
+                .zip(Proportions.apportion(child.operation.quantity, parentUnits))
+                .collect {
+                  case (lot, quantity) if quantity.signum > 0 =>
+                    val evidence = if (specified.isDefined) ReplayCost.Free else basis.missing
+                    val cost = basis.carried(
+                      lot.unitCost.times(fraction * lot.quantity).plus(evidence),
+                      date,
+                      child.instrument
+                    )
+                    ReplayLot(child.instrument, quantity, cost.over(quantity), lot.acquiredOn)
+                }
+            }
           val kept = BigDecimal(1) - fractions.sum
-          val reduced = parentLots.map(lot => lot.copy(unitCost = lot.unitCost.times(kept)))
+          val evidence = if (entered.forall(_.isDefined)) ReplayCost.Free else basis.missing
+          val reduced =
+            parentLots.map(lot => lot.copy(unitCost = lot.unitCost.times(kept).plus(evidence)))
           lots.foldLeft(afterWithdrawals.withLots(instrument, reduced))(_.withLot(_))
         case None =>
           children.foldLeft(afterWithdrawals) { (current, child) =>
-            current.withLot(Lot(child.instrument, child.operation.quantity, Costs.Free, date))
+            current.withLot(
+              ReplayLot(child.instrument, child.operation.quantity, basis.missing, date)
+            )
           }
       }
     }
 
     // The fraction of the parent's cost each new instrument takes: the allocation, kept within 0
     // and 1, and scaled down when the allocations of the spin-off add up to more than the whole.
-    private def allocatedFractions(children: List[OnInstrument]): List[BigDecimal] = {
-      val requested = children.map(allocationOf)
+    private def allocatedFractions(requested: List[BigDecimal]): List[BigDecimal] = {
       val total = requested.sum
       if (total > BigDecimal(1)) requested.map(divide(_, total)) else requested
     }
 
-    private def allocationOf(child: OnInstrument): BigDecimal =
+    private def allocationOf(child: OnInstrument): Option[BigDecimal] =
       child.operation.group
         .flatMap(group =>
           allocations.find(a => a.group == group && a.instrument == child.instrument)
         )
-        .fold(Zero)(_.costFraction.max(Zero).min(BigDecimal(1)))
+        .map(_.costFraction.max(Zero).min(BigDecimal(1)))
   }
 
   private def valueOf(leg: OnInstrument): Option[BigDecimal] =
     leg.operation.price.map(_ * leg.operation.quantity.abs)
 
   // The fraction each leg has of `legs`: by market value when every leg has a price, else by units.
-  private def sharesOf(legs: List[OnInstrument]): List[BigDecimal] = {
-    val values = legs.map(valueOf)
-    val byValue = values.forall(_.isDefined) && values.flatten.sum.signum > 0
-    val weights = if (byValue) values.flatten else legs.map(_.operation.quantity.abs)
+  private def sharesOf(
+    legs: List[OnInstrument],
+    values: List[Option[BigDecimal]]
+  ): List[BigDecimal] = {
+    val weights =
+      if (usesValueShares(values)) values.flatten else legs.map(_.operation.quantity.abs)
     val total = weights.sum
     weights.map(divide(_, total))
   }
 
+  private def usesValueShares(values: List[Option[BigDecimal]]): Boolean =
+    values.forall(_.isDefined) && values.flatten.sum.signum > 0
+
   // How the legs that gave up units share what a conversion pays: by market value when every one
   // of them has a value above zero, else by units. A leg with no share would have no lot to carry
   // its cost.
-  private def outLegWeights(legs: List[OnInstrument]): List[BigDecimal] = {
-    val values = legs.map(valueOf)
+  private def outLegWeights(
+    legs: List[OnInstrument],
+    values: List[Option[BigDecimal]]
+  ): List[BigDecimal] =
     if (values.forall(_.exists(_.signum > 0))) values.flatten
     else legs.map(_.operation.quantity.abs)
-  }
 
-  private def costOf(consumed: List[Consumed]): Map[Currency, BigDecimal] =
-    Costs.total(consumed.map(c => c.lot.unitCost.times(c.quantity)))
+  private def costOf(consumed: List[Consumed]): ReplayCost =
+    consumed.foldLeft(ReplayCost.Free)((cost, c) => cost.plus(c.lot.unitCost.times(c.quantity)))
 
   // Quantity-weighted average of the consumed lots' own holding periods, rounded to the nearest
   // whole day - see RealizedGain's doc comment. `0` when nothing was matched (nothing to average).
@@ -767,13 +1095,13 @@ object TaxLots {
   // lot that only partially covers the remainder. When `lots` is exhausted before `qty` is
   // satisfied, whatever was available is returned as consumed; the caller derives the unmatched
   // shortfall as `qty - consumed.map(_.quantity).sum`.
-  private def consume(lots: List[Lot], qty: BigDecimal): (List[Consumed], List[Lot]) = {
+  private def consume(lots: List[ReplayLot], qty: BigDecimal): (List[Consumed], List[ReplayLot]) = {
     @annotation.tailrec
     def go(
-      remaining: List[Lot],
+      remaining: List[ReplayLot],
       toConsume: BigDecimal,
       acc: List[Consumed]
-    ): (List[Consumed], List[Lot]) =
+    ): (List[Consumed], List[ReplayLot]) =
       remaining match {
         case lot :: rest if toConsume > Zero && lot.quantity <= toConsume =>
           go(rest, toConsume - lot.quantity, Consumed(lot, lot.quantity) :: acc)

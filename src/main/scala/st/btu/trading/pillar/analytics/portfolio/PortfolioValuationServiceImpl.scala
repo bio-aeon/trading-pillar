@@ -14,6 +14,7 @@ import st.btu.trading.pillar.storages.{
   PriceHistoryStorage
 }
 import st.btu.trading.pillar.strategy.indicators.Indicators.divide
+import st.btu.trading.pillar.tax.MovingWeightedAverageCostBasis
 
 import java.time.{LocalDate, ZoneOffset}
 import scala.collection.mutable
@@ -61,7 +62,8 @@ final class PortfolioValuationServiceImpl[F[_]] private (
   metadataMatches: (Source, Option[SourceSetting], InstrumentInfo) => Boolean,
   tickerBars: (Ticker, Source, Option[SourceSetting], LocalDate, LocalDate) => F[Vector[Bar]],
   acceptsClose: (LocalDate, LocalDate) => Boolean,
-  config: ValuationConfig
+  config: ValuationConfig,
+  costBasis: Option[MovingWeightedAverageCostBasisLoader[F]]
 )(implicit F: Monad[F])
     extends PortfolioValuationService[F] {
 
@@ -74,15 +76,35 @@ final class PortfolioValuationServiceImpl[F[_]] private (
     accountId: AccountId,
     from: LocalDate,
     to: LocalDate,
-    snapshotDates: Set[LocalDate]
+    dates: Set[LocalDate]
   ): F[PortfolioValuationReport] =
+    reportInternal(accountId, from, to, dates, None).map(_.report)
+
+  private def reportWithCostBasis(
+    accountId: AccountId,
+    from: LocalDate,
+    to: LocalDate,
+    dates: Set[LocalDate]
+  ): F[PortfolioValuationReportWithCostBasis] =
+    reportInternal(accountId, from, to, dates, costBasis)
+
+  private def reportInternal(
+    accountId: AccountId,
+    from: LocalDate,
+    to: LocalDate,
+    snapshotDates: Set[LocalDate],
+    loader: Option[MovingWeightedAverageCostBasisLoader[F]]
+  ): F[PortfolioValuationReportWithCostBasis] =
     if (to.isBefore(from))
       F.pure(
-        PortfolioValuationReport(
-          ValuationSeries(accountId, config.baseCurrency, Vector.empty, Set.empty, Set.empty),
-          Vector.empty,
-          Vector.empty,
-          Vector.empty
+        PortfolioValuationReportWithCostBasis(
+          PortfolioValuationReport(
+            ValuationSeries(accountId, config.baseCurrency, Vector.empty, Set.empty, Set.empty),
+            Vector.empty,
+            Vector.empty,
+            Vector.empty
+          ),
+          Map.empty
         )
       )
     else
@@ -95,9 +117,27 @@ final class PortfolioValuationServiceImpl[F[_]] private (
         tickerBars <- loadTickerBars(held.values, lookbackFrom, to)
         fxBars <- loadFxBars(neededCurrencies(ops, held), lookbackFrom, to)
         ctx = PricingContext(held, tickerBars, fxBars, config.baseCurrency, windowFor)
-      } yield buildReport(accountId, from, to, ops, ctx, keys -- held.keySet, snapshotDates)
+        report = buildReport(accountId, from, to, ops, ctx, keys -- held.keySet, snapshotDates)
+        basis <- loadCostBasis(loader, accountId, ops, held, to, report.snapshots.map(_.date).toSet)
+      } yield PortfolioValuationReportWithCostBasis(
+        report,
+        report.snapshots.map(s => s.date -> matchingBasis(s, basis)).toMap
+      )
 
   def positionsAsOf(accountId: AccountId, date: LocalDate): F[PositionSnapshot] =
+    positionsInternal(accountId, date, None).map(_.snapshot)
+
+  private def positionsWithCostBasis(
+    accountId: AccountId,
+    date: LocalDate
+  ): F[PositionSnapshotWithCostBasis] =
+    positionsInternal(accountId, date, costBasis)
+
+  private def positionsInternal(
+    accountId: AccountId,
+    date: LocalDate,
+    loader: Option[MovingWeightedAverageCostBasisLoader[F]]
+  ): F[PositionSnapshotWithCostBasis] =
     for {
       ops <- loadExecutedOperations(accountId, date, date)
       held <- resolveInstruments(positionInstruments(ops))
@@ -106,7 +146,45 @@ final class PortfolioValuationServiceImpl[F[_]] private (
       fxBars <- loadFxBars(neededCurrencies(ops, held), lookbackFrom, date)
       ctx = PricingContext(held, tickerBars, fxBars, config.baseCurrency, _ => lookbackFrom)
       state = applyOps(CashState.empty, ops.map(_._2))
-    } yield snapshot(state, date, ctx, conversionOn(date, ctx))
+      result = snapshot(state, date, ctx, conversionOn(date, ctx))
+      basis <- loadCostBasis(loader, accountId, ops, held, date, Set(date))
+    } yield PositionSnapshotWithCostBasis(result, matchingBasis(result, basis))
+
+  private def loadCostBasis(
+    loader: Option[MovingWeightedAverageCostBasisLoader[F]],
+    accountId: AccountId,
+    ops: Vector[(LocalDate, AccountOperation)],
+    held: Map[InstrumentKey, HeldInstrument],
+    through: LocalDate,
+    dates: Set[LocalDate]
+  ): F[Map[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]] =
+    loader match {
+      case None => F.pure(Map.empty)
+      case Some(value) =>
+        value.load(
+          accountId,
+          ops.map(_._2).toList,
+          held.map { case (key, instrument) => key -> instrument.currency },
+          through,
+          dates,
+          held.collect { case (key, instrument) if instrument.isFuture => key }.toSet
+        )
+    }
+
+  private def matchingBasis(
+    snapshot: PositionSnapshot,
+    basis: Map[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]
+  ): Map[InstrumentKey, BigDecimal] =
+    snapshot.positions.flatMap { position =>
+      basis
+        .get(snapshot.date)
+        .flatMap(_.get(position.instrument))
+        .filter(value =>
+          value.quantity == position.quantity && position.currency.contains(value.currency)
+        )
+        .flatMap(_.perUnit)
+        .map(position.instrument -> _)
+    }.toMap
 
   private def loadExecutedOperations(
     accountId: AccountId,
@@ -538,6 +616,33 @@ object PortfolioValuationServiceImpl {
         valuation.report(accountId, from, to, snapshotDates)
     }
 
+  private def costBasisReporting[F[_]](
+    valuation: PortfolioValuationServiceImpl[F]
+  ): PortfolioValuationService.CostBasisReporting[F] =
+    new PortfolioValuationService.CostBasisReporting[F] {
+      def dailySeries(accountId: AccountId, from: LocalDate, to: LocalDate): F[ValuationSeries] =
+        valuation.dailySeries(accountId, from, to)
+      def positionsAsOf(accountId: AccountId, date: LocalDate): F[PositionSnapshot] =
+        valuation.positionsAsOf(accountId, date)
+      def report(
+        accountId: AccountId,
+        from: LocalDate,
+        to: LocalDate,
+        dates: Set[LocalDate]
+      ): F[PortfolioValuationReport] = valuation.report(accountId, from, to, dates)
+      def positionsWithCostBasis(
+        accountId: AccountId,
+        date: LocalDate
+      ): F[PositionSnapshotWithCostBasis] = valuation.positionsWithCostBasis(accountId, date)
+      def reportWithCostBasis(
+        accountId: AccountId,
+        from: LocalDate,
+        to: LocalDate,
+        dates: Set[LocalDate]
+      ): F[PortfolioValuationReportWithCostBasis] =
+        valuation.reportWithCostBasis(accountId, from, to, dates)
+    }
+
   // Running, not-yet-base-converted state as of some date: cash and cumulative external flow, per
   // operation currency, plus the open position per instrument, as Holdings gives them.
   private final case class CashState(
@@ -657,13 +762,36 @@ object PortfolioValuationServiceImpl {
       withPriceWindow(retained(operations), directory, instruments, sources, priceHistory, config)
     )
 
+  /** Values the retained ledger with acquisition cost basis on its snapshots. */
+  def createReporting[F[_]: MonadThrow](
+    operations: AccountOperationStorage.RetainedHistory[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage[F],
+    config: ValuationConfig,
+    costBasis: MovingWeightedAverageCostBasisLoader[F]
+  ): PortfolioValuationService.CostBasisReporting[F] =
+    costBasisReporting(
+      withPriceWindow(
+        retained(operations),
+        directory,
+        instruments,
+        sources,
+        priceHistory,
+        config,
+        Some(costBasis)
+      )
+    )
+
   private def withPriceWindow[F[_]: Monad](
     operations: OperationLoad[F],
     directory: InstrumentDirectory[F],
     instruments: InstrumentStorage[F],
     sources: MarketDataSources[F],
     priceHistory: PriceHistoryStorage[F],
-    config: ValuationConfig
+    config: ValuationConfig,
+    costBasis: Option[MovingWeightedAverageCostBasisLoader[F]] = None
   ): PortfolioValuationServiceImpl[F] =
     new PortfolioValuationServiceImpl[F](
       operations,
@@ -676,7 +804,8 @@ object PortfolioValuationServiceImpl {
       (ticker, source, _, from, to) =>
         ConfiguredBars.loadFrom(priceHistory, source, ticker, from, to),
       (date, from) => !date.isBefore(from),
-      config
+      config,
+      costBasis
     )
 
   /** Creates a valuation service that also uses the last retained close before the price window. */
@@ -711,13 +840,36 @@ object PortfolioValuationServiceImpl {
       )
     )
 
+  /** Values the retained ledger with preceding closes and acquisition cost basis. */
+  def createReportingWithPrecedingBar[F[_]: MonadThrow](
+    operations: AccountOperationStorage.RetainedHistory[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig,
+    costBasis: MovingWeightedAverageCostBasisLoader[F]
+  ): PortfolioValuationService.CostBasisReporting[F] =
+    costBasisReporting(
+      withRetainedCloses(
+        retained(operations),
+        directory,
+        instruments,
+        sources,
+        priceHistory,
+        config,
+        Some(costBasis)
+      )
+    )
+
   private def withRetainedCloses[F[_]: MonadThrow](
     operations: OperationLoad[F],
     directory: InstrumentDirectory[F],
     instruments: InstrumentStorage[F],
     sources: MarketDataSources[F],
     priceHistory: PriceHistoryStorage.WithOrigin[F],
-    config: ValuationConfig
+    config: ValuationConfig,
+    costBasis: Option[MovingWeightedAverageCostBasisLoader[F]] = None
   ): PortfolioValuationServiceImpl[F] =
     new PortfolioValuationServiceImpl[F](
       operations,
@@ -740,6 +892,7 @@ object PortfolioValuationServiceImpl {
           case None => MonadThrow[F].pure(Vector.empty)
         },
       (_, _) => true,
-      config
+      config,
+      costBasis
     )
 }

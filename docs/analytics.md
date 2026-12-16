@@ -172,7 +172,16 @@ Both use the same loaded operations and quotes, with the respective valuation an
 lookbacks. The report checks FX for amounts used in the daily series or a requested snapshot.
 It identifies the first date each required rate was unavailable and gives one sample per foreign
 currency on the latest date a nonzero amount was converted. Consumers can inspect the result
-before publishing a replacement history.
+before publishing a replacement history. An optional `MovingWeightedAverageCostBasisLoader` on
+these reporting factories provides `positionsWithCostBasis` and `reportWithCostBasis`. These return
+the unchanged snapshot or report alongside maps of moving weighted-average cost per unit. The
+ordinary reporting methods do not load cost basis. The loader uses the retained operations and
+operator-entered acquisition details. A cost basis is absent when its history or required historical
+exchange rates cannot establish it, or when an optional basis input fails; an optional callback can
+report that failure. This does not affect valuation. The loader reads each currency's configured rate ticker against its fixed USD
+pivot, using the latest close on or before the acquisition date when positive; cross rates divide the two
+USD quotes. Supply its `fxTickers` map for currencies whose rate ticker differs from the default
+`<CCY>USD=X`. The snapshot joins a basis only when its quantity and currency match the holding.
 
 ### Rules
 
@@ -500,6 +509,9 @@ enum FutureExposure { case TermsUnknown; case Unpriced(pointValue: BigDecimal); 
 final case class PositionSnapshot(date: LocalDate, currency: Currency, positions: Vector[PositionValue],
                                   cash: BigDecimal, total: BigDecimal, dayChange: BigDecimal, unpriced: Int)
 ```
+
+The separate cost-basis report gives per-unit basis in each position's own `currency`, including
+when the market price is unavailable. Futures have no cost basis.
 
 Rules, sharing a `valueOnePosition` per-instrument helper that `valuePositions` (the aggregate
 `dailySeries` uses) also delegates to, so both entry points price a position identically:

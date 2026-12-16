@@ -1,6 +1,6 @@
 package st.btu.trading.pillar.analytics.portfolio
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import cats.effect.testing.specs2.CatsEffect
 import cats.syntax.foldable.*
 import org.specs2.mutable.Specification
@@ -9,7 +9,9 @@ import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.domain.BrokerInstrumentId.value
 import st.btu.trading.pillar.models.market.*
 import st.btu.trading.pillar.models.market.Ticker.value
-import st.btu.trading.pillar.testkit.{AnalyticsFakes, MarketDataFakes}
+import st.btu.trading.pillar.testkit.{AnalyticsFakes, MarketDataFakes, TaxFakes}
+import st.btu.trading.pillar.storages.TransferCostStorage
+import st.btu.trading.pillar.tax.TransferCost
 import st.btu.trading.pillar.testkit.AnalyticsFakes.accountOperation
 import st.btu.trading.pillar.testkit.MarketDataFakes.{brokerInstrument, instrumentKey}
 
@@ -223,6 +225,108 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
       )
 
   "PortfolioValuationServiceImpl" >> {
+    "snapshot cost basis" >> {
+      "uses the preceding historical cross rate in the instrument currency without a market price" >> {
+        val acquisition = LocalDate.of(2026, 1, 5)
+        val ticker = Ticker("AAA")
+        val eurUsd = Ticker("EURUSD=X")
+        for {
+          operations <- AnalyticsFakes.accountOperationStorage(
+            List(buy(acquisition, "F1", 2, 100, "EUR"))
+          )
+          directory <- MarketDataFakes.instrumentDirectory(
+            List(brokerInstrument("F1", ticker, currency = "USD"))
+          )
+          instruments <- MarketDataFakes.instrumentStorage(Map.empty)
+          prices <- MarketDataFakes.priceHistoryStorage(
+            List(bar(eurUsd, acquisition.minusDays(1), BigDecimal("1.2")))
+          )
+          sources <- MarketDataFakes.marketDataSources(yahoo = Some(MarketDataFakes.symbolViews))
+          allocations <- TaxFakes.corporateActionAllocationStorage()
+          costs <- TaxFakes.transferCostStorage()
+          overrides <- TaxFakes.transferLotOverrideStorage()
+          disposals <- TaxFakes.transferDisposalStorage()
+          loader = MovingWeightedAverageCostBasisLoader
+            .create[IO](allocations, costs, overrides, disposals, sources, prices, Map.empty)
+          service = PortfolioValuationServiceImpl.createReporting[IO](
+            operations,
+            directory,
+            instruments,
+            sources,
+            prices,
+            ValuationConfig(),
+            loader
+          )
+          snapshot <- service.positionsWithCostBasis(accountId, acquisition)
+          report <- service.reportWithCostBasis(
+            accountId,
+            acquisition,
+            acquisition,
+            Set(acquisition)
+          )
+        } yield {
+          snapshot.snapshot.positions.head.value must beNone
+          snapshot.movingWeightedAverageCostBasis.get(instrumentKey("F1")) must beSome(
+            BigDecimal(60)
+          )
+          report.movingWeightedAverageCostBasis(acquisition).get(instrumentKey("F1")) must beSome(
+            BigDecimal(60)
+          )
+        }
+      }
+      "preserves valuations and reports a failure in optional acquisition data" >> {
+        val day = LocalDate.of(2026, 1, 5)
+        val ticker = Ticker("AAA")
+        val failure = new RuntimeException("cost storage unavailable")
+        val failingCosts = new TransferCostStorage[IO] {
+          def byAccount(accountId: AccountId): IO[List[TransferCost]] = IO.raiseError(failure)
+        }
+        for {
+          operations <- AnalyticsFakes.accountOperationStorage(List(buy(day, "F1", 2, 100)))
+          directory <- MarketDataFakes.instrumentDirectory(List(brokerInstrument("F1", ticker)))
+          instruments <- MarketDataFakes.instrumentStorage(Map.empty)
+          prices <- MarketDataFakes.priceHistoryStorage(List(bar(ticker, day, 60)))
+          sources <- MarketDataFakes.marketDataSources(yahoo = Some(MarketDataFakes.symbolViews))
+          allocations <- TaxFakes.corporateActionAllocationStorage()
+          overrides <- TaxFakes.transferLotOverrideStorage()
+          disposals <- TaxFakes.transferDisposalStorage()
+          errors <- Ref.of[IO, List[Throwable]](Nil)
+          loader = MovingWeightedAverageCostBasisLoader.create[IO](
+            allocations,
+            failingCosts,
+            overrides,
+            disposals,
+            sources,
+            prices,
+            Map.empty,
+            Some((_, error) => errors.update(error :: _))
+          )
+          service = PortfolioValuationServiceImpl.createReporting[IO](
+            operations,
+            directory,
+            instruments,
+            sources,
+            prices,
+            ValuationConfig(),
+            loader
+          )
+          ordinary <- service.positionsAsOf(accountId, day)
+          ordinaryReport <- service.report(accountId, day, day, Set(day))
+          before <- errors.get
+          enriched <- service.positionsWithCostBasis(accountId, day)
+          enrichedReport <- service.reportWithCostBasis(accountId, day, day, Set(day))
+          after <- errors.get
+        } yield {
+          before must beEmpty
+          enriched.snapshot must_== ordinary
+          enrichedReport.report must_== ordinaryReport
+          enriched.snapshot.positions.head.quantity must_== BigDecimal(2)
+          enriched.movingWeightedAverageCostBasis must beEmpty
+          enrichedReport.movingWeightedAverageCostBasis(day) must beEmpty
+          after must_== List(failure, failure)
+        }
+      }
+    }
     "dailySeries" >> {
 
       "keeps a replayed day's value equal to its rolling-window value" >> {

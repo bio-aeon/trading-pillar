@@ -682,9 +682,8 @@ come first, largest `value` first; unpriced ones (no known close, no FX rate, or
 `InstrumentDirectory` does not know) follow, marked `(unpriced)`, ordered by ticker (or by the
 broker's instrument id when there's no ticker). A quantity is a decimal and prints as plain digits,
 without trailing zeros or an exponent: half a unit reads `0.5`. `price` is the instrument's own last
-known close in its own currency, followed by its date. The position value and the trailing
-`Cash` and `Total` lines are all
-in the account's base currency. A futures contract has a value of zero, since its gain or loss
+known close in its own currency, followed by its date. The position value and the trailing `Cash` and
+`Total` lines are all in the account's base currency. A futures contract has a value of zero, since its gain or loss
 reaches the cash as variation margin, so it sorts among the priced positions by that zero, and is
 listed with its contracts and its exposure in place of a value (see [`analytics.md`](analytics.md#futures)):
 
@@ -699,6 +698,11 @@ The exposure is unknown without a close or a rate, and the terms are unknown for
 broker gave none. `No positions.` in place of the list when the snapshot has none.
 Single-account app, same as `/performance`: the handler is constructed with a fixed `AccountId`, not
 derived from the chat, and uses today's date (UTC).
+
+Consumers with a `PortfolioValuationService.CostBasisReporting` may construct the handler with
+`PositionsHandler.withCostBasis`. It appends a moving weighted-average cost basis section after the
+ordinary output, with each available per-unit basis in the holding's currency, including unpriced
+holdings. Only complete lines that fit within the reply limit are included.
 
 ### `/allocation`
 
