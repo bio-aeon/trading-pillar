@@ -52,6 +52,18 @@ class SweepHandlerSpec extends Specification with CatsEffect {
   "SweepHandler" >> {
     "handle" >> {
 
+      "rejects a trailing futures selector before running a spot sweep" >> {
+        for {
+          tgGateway <- Fakes.tgGateway()
+          registry <- buildRegistry
+          priceHistory <- MarketDataFakes.priceHistoryStorage()
+          sources <- buildRouter
+          handler = new SweepHandler[IO](tgGateway, registry, priceHistory, sources, defaults)
+          _ <- handler.handle(chatId, List(strategyId.value, "AAPL", fastAxis, "FuT:TEST"))
+          messages <- tgGateway.sentMessages
+        } yield messages.head.message must_== "Futures backtesting is unavailable."
+      }
+
       "replies with a usage message when no grid axis token is given" >> {
         for {
           tgGateway <- Fakes.tgGateway()

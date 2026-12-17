@@ -59,7 +59,9 @@ final class TgUpdatesProcessImpl[F[_]: Logging](
     }
 
   private def processOneUpdate(update: tg.Update): F[Unit] =
-    commandOf(update).traverse_(runCommand)
+    commandOf(update).traverse_(command =>
+      runCommand(command, CommandDelivery.Telegram(update.update_id))
+    )
 
   // A tapped button's command is for the chat of the message its keyboard is attached to. A
   // callback that names its button by inline_message_id instead carries no chat, so it is ignored.
@@ -77,10 +79,10 @@ final class TgUpdatesProcessImpl[F[_]: Logging](
 
   // The callback is answered first, so the tapped button's loading state clears even if the
   // command is slow or fails.
-  private def runCommand(command: ChatCommand): F[Unit] =
+  private def runCommand(command: ChatCommand, delivery: CommandDelivery): F[Unit] =
     if (allowedChats.contains(command.chatId))
       command.callbackQueryId.traverse_(tgGateway.answerCallbackQuery) >>
-        commandHandleService.handleCommand(command.chatId, command.parsed)
+        commandHandleService.handleCommand(command.chatId, command.parsed, delivery)
     else warn"Ignored a command from chat ${command.chatId}, which may not run commands"
 }
 

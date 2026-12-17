@@ -60,7 +60,7 @@ object Grid {
   // Combinations beyond this are rejected rather than silently truncated - a /sweep request this
   // large is almost certainly a typo (e.g. a step of 0.01 over a range meant in whole units) and
   // would otherwise make the command run for a long time.
-  private val MaxCombinations = 100
+  private[backtest] val MaxCombinations = 100
 
   /** Expands `spec` (a parameter key to its inclusive `(from, to, step)` range) into every
     * combination, keys in alphabetical order so the result is deterministic regardless of the input
@@ -74,9 +74,10 @@ object Grid {
     spec: Map[String, (BigDecimal, BigDecimal, BigDecimal)]
   ): Either[String, List[Map[String, String]]] =
     axisValues(spec).flatMap { axes =>
-      val total = axes.foldLeft(1L) { case (acc, (_, values)) => acc * values.size }
+      val total = combinationCount(axes)
       if (total > MaxCombinations)
         Left(s"Grid too large: $total combinations (max $MaxCombinations)")
+      else if (total == 0) Right(Nil)
       else Right(cartesian(axes))
     }
 
@@ -92,13 +93,20 @@ object Grid {
         }
     }
 
-  private def values(from: BigDecimal, to: BigDecimal, step: BigDecimal): List[BigDecimal] =
+  private[backtest] def values(
+    from: BigDecimal,
+    to: BigDecimal,
+    step: BigDecimal
+  ): List[BigDecimal] =
     Iterator.iterate(from)(_ + step).takeWhile(_ <= to).take(Grid.MaxCombinations + 1).toList
 
   private def render(v: BigDecimal): String =
     if (v.isWhole) v.toBigInt.toString else v.toString
 
-  private def cartesian(axes: List[(String, List[String])]): List[Map[String, String]] =
+  private[backtest] def combinationCount(axes: List[(String, List[String])]): BigInt =
+    axes.foldLeft(BigInt(1)) { case (total, (_, values)) => total * values.size }
+
+  private[backtest] def cartesian(axes: List[(String, List[String])]): List[Map[String, String]] =
     axes.foldLeft(List(Map.empty[String, String])) { case (acc, (key, values)) =>
       for {
         combo <- acc

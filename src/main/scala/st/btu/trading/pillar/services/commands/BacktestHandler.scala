@@ -43,25 +43,28 @@ final class BacktestHandler[F[_]: Clock: Logging](
   def usage: String = BacktestHandler.Usage
 
   def handle(chatId: tg.ChatId, args: List[String]): F[Unit] =
-    args match {
-      case strategyIdRaw :: symRaw :: rest =>
-        val strategyId = StrategyId(strategyIdRaw)
-        val (paramsToken, remaining) = rest.partition(_.toLowerCase.startsWith(ParamsPrefix))
-        val years = remaining.headOption
-          .flatMap(s => Try(s.toInt).toOption)
-          .filter(_ > 0)
-          .getOrElse(BacktestHandler.DefaultYears)
-        if (symRaw.contains(","))
-          runPortfolioOrReject(chatId, strategyId, symRaw, years, paramsToken)
-        else {
-          val ticker = Ticker(symRaw.toUpperCase)
-          paramsToken match {
-            case Nil => runBacktest(chatId, strategyId, ticker, years)
-            case token :: _ => runWithParams(chatId, strategyId, ticker, years, token)
+    if (FuturesCommand.hasSelector(args))
+      Replies.reply(tgGateway, chatId, FuturesCommand.Unavailable)
+    else
+      args match {
+        case strategyIdRaw :: symRaw :: rest =>
+          val strategyId = StrategyId(strategyIdRaw)
+          val (paramsToken, remaining) = rest.partition(_.toLowerCase.startsWith(ParamsPrefix))
+          val years = remaining.headOption
+            .flatMap(s => Try(s.toInt).toOption)
+            .filter(_ > 0)
+            .getOrElse(BacktestHandler.DefaultYears)
+          if (symRaw.contains(","))
+            runPortfolioOrReject(chatId, strategyId, symRaw, years, paramsToken)
+          else {
+            val ticker = Ticker(symRaw.toUpperCase)
+            paramsToken match {
+              case Nil => runBacktest(chatId, strategyId, ticker, years)
+              case token :: _ => runWithParams(chatId, strategyId, ticker, years, token)
+            }
           }
-        }
-      case _ => Replies.reply(tgGateway, chatId, s"Usage: $usage")
-    }
+        case _ => Replies.reply(tgGateway, chatId, s"Usage: $usage")
+      }
 
   // A comma in the ticker argument means a portfolio backtest (BacktestService.runPortfolio);
   // params= is a single-strategy, single-ticker ad hoc rebuild (ParameterizedStrategy.withParameters)

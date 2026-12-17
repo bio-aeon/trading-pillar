@@ -8,7 +8,12 @@ import cats.Functor
 import st.btu.trading.pillar.gateways.TgGateway
 import st.btu.trading.pillar.models.domain.Command
 import st.btu.trading.pillar.models.tg
-import st.btu.trading.pillar.services.commands.{CommandHandler, CommandReply, ParsedCommand}
+import st.btu.trading.pillar.services.commands.{
+  CommandDelivery,
+  CommandHandler,
+  CommandReply,
+  ParsedCommand
+}
 import tofu.logging.{Logging, Logs}
 import tofu.syntax.logging.*
 
@@ -24,18 +29,34 @@ final class CommandHandleServiceImpl[F[_]: Logging: MonadThrow](
     handlers.map(h => h.command -> h).toMap
 
   def handleCommand(chatId: tg.ChatId, parsed: ParsedCommand): F[Unit] =
+    route(chatId, parsed, None)
+
+  override def handleCommand(
+    chatId: tg.ChatId,
+    parsed: ParsedCommand,
+    delivery: CommandDelivery
+  ): F[Unit] =
+    route(chatId, parsed, Some(delivery))
+
+  private def route(
+    chatId: tg.ChatId,
+    parsed: ParsedCommand,
+    delivery: Option[CommandDelivery]
+  ): F[Unit] =
     handlersByCommand.get(parsed.command) match {
-      case Some(handler) => runHandler(chatId, handler, parsed.args)
+      case Some(handler) => runHandler(chatId, handler, parsed.args, delivery)
       case None => handleUnknown(chatId)
     }
 
   private def runHandler(
     chatId: tg.ChatId,
     handler: CommandHandler[F],
-    args: List[String]
+    args: List[String],
+    delivery: Option[CommandDelivery]
   ): F[Unit] =
-    handler.handle(chatId, args).handleErrorWith { e =>
-      errorCause"Command /${handler.command.value} failed" (e) >> replyFailure(chatId, e)
+    delivery.fold(handler.handle(chatId, args))(handler.handle(chatId, args, _)).handleErrorWith {
+      e =>
+        errorCause"Command /${handler.command.value} failed" (e) >> replyFailure(chatId, e)
     }
 
   private def replyFailure(chatId: tg.ChatId, e: Throwable): F[Unit] =

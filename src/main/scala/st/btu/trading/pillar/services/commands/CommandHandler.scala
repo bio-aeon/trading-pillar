@@ -17,4 +17,8 @@ trait CommandHandler[F[_]] {
 
   /** Handles `args` for `chatId`. */
   def handle(chatId: tg.ChatId, args: List[String]): F[Unit]
+
+  /** Handles a transport delivery; handlers may override this to recognize retries. */
+  def handle(chatId: tg.ChatId, args: List[String], delivery: CommandDelivery): F[Unit] =
+    handle(chatId, args)
 }

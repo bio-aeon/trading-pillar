@@ -442,6 +442,48 @@ minimum of those returns; `consistency` is the share of them that are strictly p
 (`count(_ > 0) / count`). All three are `0` when there are no successful windows (including an empty
 `results`).
 
+## Daily futures simulations
+
+The `strategy.backtest.futures` package runs a single long, cash-settled maturity
+or a quarterly chain. A consumer supplies a `FuturesMarket` containing raw trading
+days, contract terms, settlements, RUB tick values and a reviewed calendar. Pass
+it to `FuturesSeries.prepare` with a selector, inclusive score dates, an execution
+profile and the strategy's warm-up requirement. Run the returned plan with
+`FuturesBacktestEngine.run`. The library needs no live market data clients for
+either operation.
+
+Use `FuturesSeries.validateMarket` before publishing a default chain. It checks the
+requested market slice and risk input for each already-listed replacement without
+a funding profile. Preparation validates dated quote terms and tick alignment on
+warm-up bars. Clearing inputs and reserves apply to scored dates.
+
+Different `FuturesStrategy` implementations can run on the same inputs. A strategy
+sees completed signal bars, its logical position and the simulated funds. Its
+intent can add a fixed number of contracts, use available capacity, reduce, exit
+or hold. Decisions can fill at the following opening. The reference crossover
+factory supports configurable moving-average periods.
+
+On a chain switch the successor's signal open is aligned to the outgoing open
+with a forward additive offset. Earlier signal bars keep their original values.
+Execution uses each physical contract's raw open with the profile's adverse
+ticks and per-contract, per-side fee. An unaffordable replacement leaves the
+account flat after the outgoing sale. An unresolved margin call forces an exit
+at the next modeled opening. If the run finishes first, the result records the
+pending exit and open exposure.
+
+The ledger distinguishes settled cash, unpaid variation margin and fees, and
+reserved collateral. It values both marks in a clearing with that day's point
+value, rounds each mark to kopecks, and records the payment date. Credits fund
+future orders after payment. Debit and fee reserves reduce available funds from
+accrual. User-supplied collateral and execution costs describe the scenario.
+
+`FuturesComparisons.sweep` runs up to 100 grid points with a common history anchor.
+A missing market input used by any candidate fails the comparison.
+`FuturesComparisons.walkForward` carries a fixed strategy's exposure into its test
+interval. When training selects the strategy parameters, the test starts flat
+with the training signal prefix and its own starting cash. Results expose fills,
+switches, clearings, margin calls, skipped orders and daily equity in event order.
+
 ## Persistence and JSON layout
 
 trading-pillar defines the storage *trait* only; `BacktestRunStorage` has no built-in JSON codec

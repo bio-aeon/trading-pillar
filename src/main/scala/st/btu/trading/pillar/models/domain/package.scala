@@ -1,6 +1,7 @@
 package st.btu.trading.pillar.models
 
 import cats.Show
+import io.circe.{Codec, Decoder, Encoder}
 import tofu.logging.Loggable
 
 import java.util.Locale
@@ -103,6 +104,13 @@ package object domain {
     }
 
     extension (currency: Currency) def value: String = currency
+
+    /** Allows consumers to compare a currency with its exact normalised string code. */
+    implicit val canEqualCode: CanEqual[Currency, String] = CanEqual.derived
+
+    /** Encodes the normalised currency as a string and normalises incoming codes. */
+    implicit val codecForCurrency: Codec[Currency] =
+      Codec.from(Decoder.decodeString.map(apply), Encoder.encodeString.contramap(_.value))
   }
 
   /** The version of the Tinkoff API contract a portfolio operation was read with. */

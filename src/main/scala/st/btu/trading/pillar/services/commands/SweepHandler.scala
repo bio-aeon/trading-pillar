@@ -35,15 +35,18 @@ final class SweepHandler[F[_]: Clock: Async](
       s"(more key=from:to:step) - parameter sweep, top $TopN by Sharpe"
 
   def handle(chatId: tg.ChatId, args: List[String]): F[Unit] =
-    args match {
-      case strategyIdRaw :: symRaw :: rest if rest.nonEmpty =>
-        parseArgs(rest) match {
-          case Right((years, spec)) if spec.nonEmpty =>
-            runSweep(chatId, StrategyId(strategyIdRaw), Ticker(symRaw.toUpperCase), years, spec)
-          case _ => Replies.reply(tgGateway, chatId, s"Usage: $usage")
-        }
-      case _ => Replies.reply(tgGateway, chatId, s"Usage: $usage")
-    }
+    if (FuturesCommand.hasSelector(args))
+      Replies.reply(tgGateway, chatId, FuturesCommand.Unavailable)
+    else
+      args match {
+        case strategyIdRaw :: symRaw :: rest if rest.nonEmpty =>
+          parseArgs(rest) match {
+            case Right((years, spec)) if spec.nonEmpty =>
+              runSweep(chatId, StrategyId(strategyIdRaw), Ticker(symRaw.toUpperCase), years, spec)
+            case _ => Replies.reply(tgGateway, chatId, s"Usage: $usage")
+          }
+        case _ => Replies.reply(tgGateway, chatId, s"Usage: $usage")
+      }
 
   private def runSweep(
     chatId: tg.ChatId,

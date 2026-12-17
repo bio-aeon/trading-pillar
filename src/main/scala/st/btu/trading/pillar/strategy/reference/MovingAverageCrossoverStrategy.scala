@@ -15,37 +15,37 @@ final class MovingAverageCrossoverStrategy(
   require(fast > 0, "fast must be positive")
   require(slow > 0, "slow must be positive")
   require(fast < slow, "fast must be less than slow")
+  require(slow < Int.MaxValue, "slow must be below Int.MaxValue")
 
   val id: StrategyId = StrategyId(s"ma-cross-$fast-$slow")
 
   val name: String = s"Moving Average Crossover ($fast/$slow)"
 
-  val parameters: Map[String, String] = Map("fast" -> fast.toString, "slow" -> slow.toString)
+  val parameters: Map[String, String] = Map(
+    MovingAverageCrossover.FastKey -> fast.toString,
+    MovingAverageCrossover.SlowKey -> slow.toString
+  )
 
   val warmupBars: Int = slow + 1
 
   def onBar(ctx: StrategyContext, bar: Bar): List[StrategySignal] = {
     val closes = ctx.history.closes
-    (for {
-      currFast <- Indicators.sma(closes, fast)
-      currSlow <- Indicators.sma(closes, slow)
-      prevFast <- Indicators.sma(closes.dropRight(1), fast)
-      prevSlow <- Indicators.sma(closes.dropRight(1), slow)
-    } yield {
-      val crossedUp = prevFast <= prevSlow && currFast > currSlow
-      val crossedDown = prevFast >= prevSlow && currFast < currSlow
-      if (crossedUp && ctx.position.isEmpty)
-        List(
-          StrategySignal.Buy(ctx.ticker, Sizing.AllIn, s"$name: fast SMA crossed above slow SMA")
-        )
-      else if (crossedDown && ctx.position.isDefined)
-        List(
-          StrategySignal
-            .Sell(ctx.ticker, Sizing.ClosePosition, s"$name: fast SMA crossed below slow SMA")
-        )
-      else
-        List(StrategySignal.Hold(s"$name: no crossover"))
-    }).getOrElse(List(StrategySignal.Hold(s"$name: insufficient history")))
+    MovingAverageCrossover
+      .decision(closes, fast, slow, ctx.position.isDefined)
+      .map {
+        case MovingAverageCrossover.Decision.Buy =>
+          List(
+            StrategySignal.Buy(ctx.ticker, Sizing.AllIn, s"$name: fast SMA crossed above slow SMA")
+          )
+        case MovingAverageCrossover.Decision.Sell =>
+          List(
+            StrategySignal
+              .Sell(ctx.ticker, Sizing.ClosePosition, s"$name: fast SMA crossed below slow SMA")
+          )
+        case MovingAverageCrossover.Decision.Hold =>
+          List(StrategySignal.Hold(s"$name: no crossover"))
+      }
+      .getOrElse(List(StrategySignal.Hold(s"$name: insufficient history")))
   }
 
   override def proximity(ctx: StrategyContext, bar: Bar): Option[PreSignal] =
@@ -87,15 +87,20 @@ final class MovingAverageCrossoverStrategy(
         MovingAverageCrossoverStrategy.ParameterKeys
       )
       newFast <- params
-        .get("fast")
-        .fold[Either[String, Int]](Right(fast))(ParameterizedStrategy.parseInt("fast", _))
+        .get(MovingAverageCrossover.FastKey)
+        .fold[Either[String, Int]](Right(fast))(
+          ParameterizedStrategy.parseInt(MovingAverageCrossover.FastKey, _)
+        )
       newSlow <- params
-        .get("slow")
-        .fold[Either[String, Int]](Right(slow))(ParameterizedStrategy.parseInt("slow", _))
+        .get(MovingAverageCrossover.SlowKey)
+        .fold[Either[String, Int]](Right(slow))(
+          ParameterizedStrategy.parseInt(MovingAverageCrossover.SlowKey, _)
+        )
       newProximityThreshold <- params
-        .get("proximityThreshold")
+        .get(MovingAverageCrossoverStrategy.ProximityThresholdKey)
         .fold[Either[String, BigDecimal]](Right(proximityThreshold))(
-          ParameterizedStrategy.parseBigDecimal("proximityThreshold", _)
+          ParameterizedStrategy
+            .parseBigDecimal(MovingAverageCrossoverStrategy.ProximityThresholdKey, _)
         )
       strategy <- ParameterizedStrategy.buildChecked(
         new MovingAverageCrossoverStrategy(newFast, newSlow, newProximityThreshold)
@@ -103,8 +108,34 @@ final class MovingAverageCrossoverStrategy(
     } yield strategy
 }
 
+private[pillar] object MovingAverageCrossover {
+  val FastKey = "fast"
+  val SlowKey = "slow"
+
+  enum Decision { case Buy, Sell, Hold }
+  import Decision.{Buy, Hold, Sell}
+
+  def decision(
+    closes: Vector[BigDecimal],
+    fast: Int,
+    slow: Int,
+    holding: Boolean
+  ): Option[Decision] =
+    for {
+      currFast <- Indicators.sma(closes, fast)
+      currSlow <- Indicators.sma(closes, slow)
+      prevFast <- Indicators.sma(closes.dropRight(1), fast)
+      prevSlow <- Indicators.sma(closes.dropRight(1), slow)
+    } yield
+      if (prevFast <= prevSlow && currFast > currSlow && !holding) Buy
+      else if (prevFast >= prevSlow && currFast < currSlow && holding) Sell
+      else Hold
+}
+
 object MovingAverageCrossoverStrategy {
   val DefaultProximityThreshold: BigDecimal = BigDecimal("0.01")
 
-  private val ParameterKeys = Set("fast", "slow", "proximityThreshold")
+  private val ProximityThresholdKey = "proximityThreshold"
+  private val ParameterKeys =
+    Set(MovingAverageCrossover.FastKey, MovingAverageCrossover.SlowKey, ProximityThresholdKey)
 }

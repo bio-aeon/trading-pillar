@@ -314,6 +314,28 @@ class BacktestHandlerSpec extends Specification with CatsEffect {
       }
     }
 
+    "tagged futures" >> {
+      "rejects a trailing or mixed selector before running a spot backtest" >> {
+        for {
+          tgGateway <- Fakes.tgGateway()
+          registry <- buildRegistry
+          service <- StrategyFakes.backtestService(_ =>
+            IO.raiseError(new RuntimeException("unexpected spot run"))
+          )
+          sources <- buildRouter
+          handler = new BacktestHandler[IO](tgGateway, registry, service, sources, defaults)
+          _ <- handler.handle(chatId, List(strategyId.value, "AAPL", "FuT:TEST"))
+          _ <- handler.handle(chatId, List(strategyId.value, "AAPL,cHaIn:SPYF"))
+          messages <- tgGateway.sentMessages
+          calls <- service.calls
+        } yield (messages.map(_.message), calls) must_==
+          ((
+            List("Futures backtesting is unavailable.", "Futures backtesting is unavailable."),
+            Nil
+          ))
+      }
+    }
+
     "stored bars" >> {
 
       // No adapter is wired for any source: the handler may consult only the tickers' settings.
