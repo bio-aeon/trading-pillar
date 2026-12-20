@@ -17,7 +17,7 @@ import st.btu.trading.pillar.models.market.*
 import st.btu.trading.pillar.services.HeldInstrumentPricing.Outcome
 import st.btu.trading.pillar.services.commands.SourceSettings
 import st.btu.trading.pillar.storages.*
-import st.btu.trading.pillar.tax.{TransferCost, TransferDisposal}
+import st.btu.trading.pillar.tax.{TaxFxPlan, TransferCost, TransferDisposal}
 import tofu.logging.{Logging, Logs}
 import tofu.syntax.logging.*
 
@@ -34,7 +34,8 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
   ratesFor: AccountId => List[RateTickerConfig],
   disposalInputs: Option[HeldInstrumentsServiceImpl.DisposalInputs[F]],
   transferLotOverrides: Option[TransferLotOverrideStorage[F]],
-  accountRates: Option[HeldInstrumentsServiceImpl.AccountRateInputs[F]]
+  accountRates: Option[HeldInstrumentsServiceImpl.AccountRateInputs[F]],
+  taxFxFor: AccountId => Option[TaxFxPlan]
 )(implicit F: MonadThrow[F], clock: Clock[F])
     extends HeldInstrumentsService[F] {
   import HeldInstrumentsServiceImpl.*
@@ -277,13 +278,36 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
     accountId: AccountId,
     currencies: Set[Currency],
     now: ZonedDateTime
-  ): F[Unit] = {
-    val wanted = rateTickersOf(currencies, ratesFor(accountId))
-    F.whenA(wanted.nonEmpty)(
-      watchlist.byAccount(accountId).map(_.map(_.ticker).toSet).flatMap { listed =>
-        wanted.filterNot(rate => listed(rate.ticker)).traverse_(addRateTicker(accountId, _, now))
+  ): F[Unit] =
+    for {
+      taxRates <- taxRateTickers(accountId, currencies)
+      wanted = (rateTickersOf(currencies, ratesFor(accountId)) ++ taxRates)
+        .sortBy(_.ticker.value)
+        .distinctBy(_.ticker)
+      _ <- F.whenA(wanted.nonEmpty)(
+        watchlist.byAccount(accountId).map(_.map(_.ticker).toSet).flatMap { listed =>
+          wanted.filterNot(rate => listed(rate.ticker)).traverse_(addRateTicker(accountId, _, now))
+        }
+      )
+    } yield ()
+
+  private def taxRateTickers(account: AccountId, currencies: Set[Currency]): F[List[RateTicker]] = {
+    val required = taxFxFor(account).toList
+      .flatMap { plan =>
+        currencies.toList.flatMap(c => plan.seriesFor(c).getOrElse(Vector.empty))
       }
-    )
+      .distinct
+      .sortBy(_.ticker.value)
+    required
+      .traverse { series =>
+        sources.settingFor(series.ticker).flatMap { effective =>
+          if (series.matches(effective)) F.pure(Some(RateTicker(series.ticker, series.base)))
+          else
+            warn"Tax FX ticker ${series.ticker} for account ${account.value} has an incompatible source setting"
+              .as(Option.empty[RateTicker])
+        }
+      }
+      .map(_.flatten)
   }
 
   // The rate ticker of each currency into each base currency it is not, in the order of the tickers.
@@ -428,6 +452,38 @@ object HeldInstrumentsServiceImpl {
     brokerInstruments: BrokerInstrumentStorage[F],
     instrumentMetadata: InstrumentStorage[F]
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
+    createForAccountRates(
+      accounts,
+      operations,
+      transferCosts,
+      watchlist,
+      tickerSources,
+      directory,
+      sources,
+      ratesFor,
+      transferDisposals,
+      transferLotOverrides,
+      brokerInstruments,
+      instrumentMetadata,
+      _ => None
+    )
+
+  /** Also discovers the physical rate series required by each account's tax conversion plan. */
+  def createForAccountRates[I[_]: Functor, F[_]: MonadThrow: Clock](
+    accounts: AccountStorage[F],
+    operations: AccountOperationStorage.RetainedHistory[F],
+    transferCosts: TransferCostStorage[F],
+    watchlist: WatchlistStorage[F],
+    tickerSources: TickerSourceStorage[F],
+    directory: InstrumentDirectory[F],
+    sources: MarketDataSources[F],
+    ratesFor: AccountId => List[RateTickerConfig],
+    transferDisposals: TransferDisposalStorage[F],
+    transferLotOverrides: TransferLotOverrideStorage[F],
+    brokerInstruments: BrokerInstrumentStorage[F],
+    instrumentMetadata: InstrumentStorage[F],
+    taxFxFor: AccountId => Option[TaxFxPlan]
+  )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     make(
       accounts,
       operations,
@@ -439,7 +495,8 @@ object HeldInstrumentsServiceImpl {
       ratesFor,
       Some(DisposalInputs(operations, transferDisposals)),
       Some(transferLotOverrides),
-      Some(AccountRateInputs(operations, brokerInstruments, instrumentMetadata))
+      Some(AccountRateInputs(operations, brokerInstruments, instrumentMetadata)),
+      taxFxFor
     )
 
   private def make[I[_]: Functor, F[_]: MonadThrow: Clock](
@@ -453,7 +510,8 @@ object HeldInstrumentsServiceImpl {
     ratesFor: AccountId => List[RateTickerConfig],
     disposalInputs: Option[DisposalInputs[F]],
     transferLotOverrides: Option[TransferLotOverrideStorage[F]],
-    accountRates: Option[AccountRateInputs[F]]
+    accountRates: Option[AccountRateInputs[F]],
+    taxFxFor: AccountId => Option[TaxFxPlan] = _ => None
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     logs
       .forService[HeldInstrumentsService[F]]
@@ -469,7 +527,8 @@ object HeldInstrumentsServiceImpl {
           ratesFor,
           disposalInputs,
           transferLotOverrides,
-          accountRates
+          accountRates,
+          taxFxFor
         )
       )
 }

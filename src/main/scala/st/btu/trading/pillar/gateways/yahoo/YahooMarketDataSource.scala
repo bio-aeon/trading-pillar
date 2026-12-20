@@ -34,17 +34,32 @@ final class YahooMarketDataSource[F[_]: Logging] private (
 
   def origin: SourceSetting = SourceSetting.Yahoo(lookupSymbol)
 
-  def onSymbol(symbol: Option[YahooSymbol]): MarketDataSource[F] =
+  def onSymbol(symbol: Option[YahooSymbol]): YahooMarketDataSource[F] =
     new YahooMarketDataSource[F](api, metadataCache, metadataTtl, symbol)
 
   def dailyBars(ticker: Ticker, since: LocalDate, until: LocalDate): F[List[Bar]] =
+    dailyBarsInZone(ticker, since, until, _ => ZoneOffset.UTC)
+
+  /** Reads inclusive exchange calendar dates using the exchange time zone in Yahoo's metadata. Bars
+    * use the same filtering and currency conversion as [[dailyBars]].
+    */
+  def dailyBarsOnExchangeDates(ticker: Ticker, since: LocalDate, until: LocalDate): F[List[Bar]] =
+    dailyBarsInZone(ticker, since, until, meta => ZoneId.of(meta.exchangeTimezoneName))
+
+  private def dailyBarsInZone(
+    ticker: Ticker,
+    since: LocalDate,
+    until: LocalDate,
+    zoneFor: YahooMetadata => ZoneId
+  ): F[List[Bar]] =
     for {
       meta <- cachedMetadata(ticker)
+      zone <- F.catchNonFatal(zoneFor(meta))
       chart_? <- F.adaptError(
         api.dailyChart(
           queried(ticker).value,
-          since.atStartOfDay(ZoneOffset.UTC),
-          until.plusDays(1).atStartOfDay(ZoneOffset.UTC)
+          since.atStartOfDay(zone),
+          until.plusDays(1).atStartOfDay(zone)
         )
       )(mapError(ticker))
       bars <- chart_?.fold(F.pure(List.empty[Bar]))(chart => buildBars(ticker, meta, chart.quotes))

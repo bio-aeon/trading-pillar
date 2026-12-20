@@ -8,7 +8,7 @@ import st.btu.trading.pillar.gateways.TgGateway
 import st.btu.trading.pillar.models.domain.{AccountId, Command}
 import st.btu.trading.pillar.models.market.Ticker
 import st.btu.trading.pillar.models.tg
-import st.btu.trading.pillar.tax.{Lot, TaxReport, TaxService}
+import st.btu.trading.pillar.tax.{Lot, TaxConfig, TaxReport, TaxService}
 
 import java.time.temporal.ChronoUnit
 import java.time.LocalDate
@@ -32,19 +32,26 @@ final class LotsHandler[F[_]: Monad: Clock](
         for {
           today <- Replies.todayUtc[F]
           lots <- taxService.openLots(accountId, ticker)
-          _ <- Replies.reply(tgGateway, chatId, format(ticker, lots, today))
+          _ <- Replies.reply(
+            tgGateway,
+            chatId,
+            LotsReply.format(ticker, lots, today, Some(taxService.config))
+          )
         } yield ()
       case Nil => Replies.reply(tgGateway, chatId, s"Usage: $usage")
     }
 
-  private def format(ticker: Ticker, lots: List[Lot], today: LocalDate): String =
-    if (lots.isEmpty) s"No open lots for ${ticker.value}."
-    else lots.map(formatLot(_, today)).mkString("\n")
+}
 
-  private def formatLot(lot: Lot, today: LocalDate): String = {
+private[commands] object LotsReply {
+  def format(ticker: Ticker, lots: List[Lot], today: LocalDate, policy: Option[TaxConfig]): String =
+    if (lots.isEmpty) s"No open lots for ${ticker.value}."
+    else lots.map(formatLot(_, today, policy)).mkString("\n")
+
+  private def formatLot(lot: Lot, today: LocalDate, policy: Option[TaxConfig]): String = {
     val holdingDays = ChronoUnit.DAYS.between(lot.acquiredOn, today)
     val longTermSuffix =
-      if (TaxReport.isLongTerm(holdingDays, taxService.config)) ", long-term" else ""
+      if (policy.exists(TaxReport.isLongTerm(holdingDays, _))) ", long-term" else ""
     s"${Replies.plain(lot.quantity)} @ ${unitCostOf(lot)} acquired ${lot.acquiredOn} ($holdingDays day(s)$longTermSuffix)"
   }
 

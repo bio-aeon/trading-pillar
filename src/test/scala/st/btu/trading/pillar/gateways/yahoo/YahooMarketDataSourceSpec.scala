@@ -1,6 +1,6 @@
 package st.btu.trading.pillar.gateways.yahoo
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import cats.effect.testing.specs2.CatsEffect
 import io.github.coinductive.yfinance4s.models.{Ticker as YfTicker, YFinanceError}
 import org.specs2.mutable.Specification
@@ -12,7 +12,7 @@ import st.btu.trading.pillar.testkit.MarketDataFakes
 import st.btu.trading.pillar.testkit.MarketDataFakes.delayForIO
 import tofu.logging.{Logging, Logs}
 
-import java.time.{LocalDate, ZonedDateTime}
+import java.time.{Instant, LocalDate, ZonedDateTime}
 import scala.concurrent.duration.*
 
 class YahooMarketDataSourceSpec extends Specification with CatsEffect {
@@ -199,6 +199,70 @@ class YahooMarketDataSourceSpec extends Specification with CatsEffect {
             .dailyBars(ticker, LocalDate.of(2024, 1, 1), LocalDate.of(2024, 1, 31))
             .attempt
         } yield result must beLeft(MarketDataError.RateLimited(Some(5.seconds)))
+      }
+    }
+
+    "dailyBarsOnExchangeDates" >> {
+      "uses London exchange dates at the UTC day boundary" >> {
+        val date = LocalDate.of(2024, 4, 1)
+        val anchor = quote(ZonedDateTime.parse("2024-03-31T23:30:00Z"))
+        val after = quote(ZonedDateTime.parse("2024-04-01T23:00:00Z"))
+        for {
+          underlying <- londonApi(currency = "GBP", quotes = List(anchor, after))
+          calls <- Ref.of[IO, List[(String, ZonedDateTime, ZonedDateTime)]](Nil)
+          api = new YahooApi[IO] {
+            def metadata(symbol: String): IO[YahooMetadata] = underlying.metadata(symbol)
+            def dividends(
+              symbol: String,
+              since: ZonedDateTime,
+              until: ZonedDateTime
+            ): IO[List[YahooDividend]] = underlying.dividends(symbol, since, until)
+            def dailyChart(
+              symbol: String,
+              since: ZonedDateTime,
+              until: ZonedDateTime
+            ): IO[Option[YahooChart]] =
+              calls
+                .update(_ :+ (symbol, since, until))
+                .flatMap(_ =>
+                  underlying
+                    .dailyChart(symbol, since, until)
+                    .map(
+                      _.map(chart =>
+                        chart.copy(quotes =
+                          chart.quotes.filter(q =>
+                            !q.datetime.toInstant.isBefore(since.toInstant) &&
+                              q.datetime.toInstant.isBefore(until.toInstant)
+                          )
+                        )
+                      )
+                    )
+                )
+          }
+          source <- buildSource(api)
+          view = source.onSymbol(Some(vodL))
+          localBars <- view.dailyBarsOnExchangeDates(vod, date, date)
+          _ <- view.dailyBars(vod, date, date)
+          ranges <- calls.get
+          metadataCalls <- underlying.metadataCalls
+        } yield {
+          localBars.map(_.date) must_== List(date)
+          ranges.map { case (symbol, since, until) =>
+            (symbol, since.toInstant, until.toInstant)
+          } must_== List(
+            (
+              londonName,
+              Instant.parse("2024-03-31T23:00:00Z"),
+              Instant.parse("2024-04-01T23:00:00Z")
+            ),
+            (
+              londonName,
+              Instant.parse("2024-04-01T00:00:00Z"),
+              Instant.parse("2024-04-02T00:00:00Z")
+            )
+          )
+          metadataCalls must_== List(londonName)
+        }
       }
     }
 

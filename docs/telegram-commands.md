@@ -905,8 +905,13 @@ on futures lowers it (here 54200 - 12000 + 1000). `Reward income` is the market 
 rewards, such as the distributions and airdrops of a Binance account, and like the dividend and
 coupon income it is shown for reference and is not in the estimated tax. A trailing line,
 `"N amount(s) could not be converted to RUB and were excluded."`, appears only when
-`unconverted > 0`. Single-account app, same as every other handler: the handler is constructed with
-a fixed `AccountId`, not derived from the chat.
+`unconverted > 0`. The basic handler is bound to the consumer's default account.
+
+With account-aware tax commands enabled, use `/tax [year] [account=ID]`. An omitted year
+uses the current UTC year, and an omitted account uses the default account. For example,
+`/tax 2025 account=2` requests account 2 for a caller with access. The reply identifies the
+account, currency and data cut-off. A summary profile shows gains, income and withholding.
+The estimate fields require a configured policy and sufficient inputs.
 
 ### `/lots`
 
@@ -927,6 +932,10 @@ and a trailing `, long-term` when `holdingDays >= TaxConfig.longTermYears * 365`
 paid in several currencies joins its parts with ` + `, ordered by currency code, as in
 `@ 0.00123 BNB + 20000.00 EUR`; a lot that cost nothing shows `@ 0`. `No open lots for SYM.` when
 there are none (including an unknown ticker, and a futures contract, which has no lots).
+
+With account selection enabled, `/lots MSFT account=2` requests account 2's open lots.
+The account's own policy determines whether the reply marks a lot as long-term. Costs
+retain their original currencies.
 `Usage: ...` when the ticker is missing.
 
 ### `/export`

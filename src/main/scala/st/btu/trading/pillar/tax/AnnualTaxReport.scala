@@ -1,6 +1,7 @@
 package st.btu.trading.pillar.tax
 
 import st.btu.trading.pillar.models.domain.Currency
+import st.btu.trading.pillar.models.market.{Bar, Ticker}
 
 /** One account's estimated annual tax picture; every monetary field is expressed in `currency`.
   *
@@ -47,3 +48,18 @@ final case class AnnualTaxReport(
   unconverted: Int,
   currency: Currency
 )
+
+/** The unadjusted close eligible for a dated conversion under legacy lookup rules. An empty `bar`
+  * means the lookup found no close.
+  */
+final case class LegacyTaxFxRate(
+  request: TaxFxRequest,
+  ticker: Ticker,
+  bar: Option[Bar],
+  figures: Set[TaxFigure]
+)
+
+/** A legacy estimate with its dated rate requirements, ordered by request date and source currency.
+  * A close may be eligible even when another missing rate excludes the same contribution.
+  */
+final case class LegacyTaxReportWithFx(report: AnnualTaxReport, rates: Vector[LegacyTaxFxRate])

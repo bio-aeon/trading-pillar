@@ -8,7 +8,7 @@ import cats.syntax.traverse.*
 import st.btu.trading.pillar.analytics.{FxRates, OperationHistoryYears}
 import st.btu.trading.pillar.gateways.{InstrumentDirectory, MarketDataSources}
 import st.btu.trading.pillar.models.domain.{AccountId, AccountOperation, Currency, InstrumentKey}
-import st.btu.trading.pillar.models.market.{BrokerInstrument, Ticker}
+import st.btu.trading.pillar.models.market.{Bar, BrokerInstrument, Ticker}
 import st.btu.trading.pillar.storages.*
 
 import java.time.{LocalDate, ZoneOffset, ZonedDateTime}
@@ -27,6 +27,34 @@ final class TaxServiceImpl[F[_]: Monad: Clock] private (
   private val lotInputs = retainedCapabilities.flatMap(_.transferLots)
 
   def annualReport(accountId: AccountId, year: Int): F[AnnualTaxReport] =
+    loadReport(accountId, year).map(legacyReport(year, _))
+
+  /** Builds the legacy estimate and records the rates eligible under its lookup rules. */
+  def annualReportWithFx(accountId: AccountId, year: Int): F[LegacyTaxReportWithFx] =
+    loadReport(accountId, year).map { inputs =>
+      val rates = TaxReport
+        .prepare(year, inputs.ledger, inputs.operations, inputs.futures)
+        .requirements(config.baseCurrency)
+        .toVector
+        .sortBy { case (request, _) => (request.date.toEpochDay, request.source.value) }
+        .map { case (request, figures) =>
+          val ticker = FxRates.rateTicker(request.source, config.baseCurrency, config.fxTickers)
+          LegacyTaxFxRate(request, ticker, inputs.barFor(request), figures)
+        }
+      LegacyTaxReportWithFx(legacyReport(year, inputs), rates)
+    }
+
+  private def legacyReport(year: Int, inputs: TaxServiceImpl.LegacyInputs): AnnualTaxReport =
+    TaxReport.annual(
+      year,
+      inputs.ledger,
+      inputs.operations,
+      (currency, date) => inputs.barFor(TaxFxRequest(currency, date)).map(_.close),
+      config,
+      inputs.futures
+    )
+
+  private def loadReport(accountId: AccountId, year: Int): F[TaxServiceImpl.LegacyInputs] =
     for {
       lots <- loadTransferLots(accountId)
       selection <- reportOperations(accountId, year, lots)
@@ -34,13 +62,9 @@ final class TaxServiceImpl[F[_]: Monad: Clock] private (
       disposals = selection.disposals
       costs <- transferCosts.byAccount(accountId)
       (ledger, records) <- buildLedger(accountId, ops, costs, disposals, lots, selection.records)
-      fxRate <- fxRateFn(ops, costs, disposals, lots, ledger, year)
-    } yield TaxReport.annual(year, ledger, ops, fxRate, config, futuresIn(records))
+      rates <- loadRateBars(ops, costs, disposals, lots, ledger, year)
+    } yield TaxServiceImpl.LegacyInputs(ops, ledger, TaxLedger.futuresIn(records), rates)
 
-  // Resolves the ticker back to its instruments through the same directory records buildLedger
-  // already read, because the directory only looks up by key. A ticker can have an instrument per
-  // board, so the lots of every one are returned: concatenated in instrument order, then stably
-  // sorted by date, which leaves lots acquired on the same date in instrument order.
   def openLots(accountId: AccountId, ticker: Ticker): F[List[Lot]] =
     for {
       lots <- loadTransferLots(accountId)
@@ -53,11 +77,7 @@ final class TaxServiceImpl[F[_]: Monad: Clock] private (
       }
       costs <- transferCosts.byAccount(accountId)
       (ledger, records) <- buildLedger(accountId, ops, costs, Nil, lots, Map.empty)
-    } yield records.toList
-      .collect { case (instrument, record) if record.ticker == ticker => instrument }
-      .sorted
-      .flatMap(instrument => ledger.open.getOrElse(instrument, Nil))
-      .sortBy(_.acquiredOn.toEpochDay)
+    } yield TaxLedger.lotsFor(ticker, ledger, records)
 
   private def loadTransferLots(accountId: AccountId): F[List[TransferLotOverride]] =
     lotInputs.fold(Monad[F].pure(List.empty[TransferLotOverride]))(_.storage.byAccount(accountId))
@@ -125,10 +145,6 @@ final class TaxServiceImpl[F[_]: Monad: Clock] private (
       operations.operations(accountId, since, now).map(_.toList)
     }
 
-  // The directory's records are read once per call, over the distinct instruments actually present
-  // in `ops` - at most one InstrumentDirectory lookup per instrument, not per operation. They give
-  // the tickers and tell the futures, and are returned alongside the ledger so openLots can
-  // resolve a ticker back to its instruments through the very same mapping.
   private def buildLedger(
     accountId: AccountId,
     ops: List[AccountOperation],
@@ -138,36 +154,37 @@ final class TaxServiceImpl[F[_]: Monad: Clock] private (
     known: Map[InstrumentKey, Option[BrokerInstrument]]
   ): F[(LotLedger, Map[InstrumentKey, BrokerInstrument])] =
     for {
-      pairs <- ops.iterator
-        .flatMap(_.instrument)
-        .toSet
-        .toVector
-        .filterNot(known.contains)
-        .traverse(key => directory.byKey(key).map(key -> _))
+      records <- TaxLedger.recordsFor(
+        ops.iterator.flatMap(_.instrument).toSet,
+        known,
+        directory.byKey
+      )
       stored <- allocations.byAccount(accountId)
-      records = (known ++ pairs).collect { case (key, Some(record)) => key -> record }
-      tickerOf = (key: InstrumentKey) => records.get(key).map(_.ticker)
-      futures = futuresIn(records)
       ledger <- lotInputs match {
         case Some(inputs) if lots.nonEmpty =>
-          inputs.effect.fromEither(
-            TaxLots.fifoWithTransferLots(ops, tickerOf, lots, stored, costs, futures, disposals)
+          inputs.effect.fromEither(TaxLedger.replay(ops, records, stored, costs, disposals, lots))
+        case _ =>
+          Monad[F].pure(
+            TaxLots.fifo(
+              ops,
+              key => records.get(key).map(_.ticker),
+              stored,
+              costs,
+              TaxLedger.futuresIn(records),
+              disposals
+            )
           )
-        case _ => Monad[F].pure(TaxLots.fifo(ops, tickerOf, stored, costs, futures, disposals))
       }
     } yield (ledger, records)
 
-  private def futuresIn(records: Map[InstrumentKey, BrokerInstrument]): Set[InstrumentKey] =
-    records.collect { case (key, record) if record.isFuture => key }.toSet
-
-  private def fxRateFn(
+  private def loadRateBars(
     ops: List[AccountOperation],
     costs: List[TransferCost],
     disposals: List[TransferDisposal],
     lots: List[TransferLotOverride],
     ledger: LotLedger,
     year: Int
-  ): F[(Currency, LocalDate) => Option[BigDecimal]] =
+  ): F[Map[Currency, Vector[Bar]]] =
     Clock[F].realTimeInstant.flatMap { instant =>
       val today = LocalDate.ofInstant(instant, ZoneOffset.UTC)
       val historyStart = today.minusYears(OperationHistoryYears.toLong)
@@ -205,15 +222,21 @@ final class TaxServiceImpl[F[_]: Monad: Clock] private (
           }
           bars.map(ccy -> _)
         }
-        .map { pairs =>
-          val barsByCcy = pairs.toMap
-          (ccy: Currency, date: LocalDate) =>
-            barsByCcy.get(ccy).flatMap(FxRates.closeOnOrBefore(_, date))
-        }
+        .map(_.toMap)
     }
 }
 
 object TaxServiceImpl {
+
+  private final case class LegacyInputs(
+    operations: List[AccountOperation],
+    ledger: LotLedger,
+    futures: Set[InstrumentKey],
+    bars: Map[Currency, Vector[Bar]]
+  ) {
+    def barFor(request: TaxFxRequest): Option[Bar] =
+      bars.get(request.source).flatMap(FxRates.barOnOrBefore(_, request.date))
+  }
 
   private final case class ReportInput(
     operations: List[AccountOperation],
@@ -292,6 +315,30 @@ object TaxServiceImpl {
     transferDisposals: TransferDisposalStorage[F],
     transferLotOverrides: TransferLotOverrideStorage[F]
   ): TaxService[F] =
+    createWithFxEvidence(
+      operations,
+      allocations,
+      transferCosts,
+      directory,
+      sources,
+      priceHistory,
+      config,
+      transferDisposals,
+      transferLotOverrides
+    )
+
+  /** Creates the legacy retained-history service with optional audit of the selected rate dates. */
+  def createWithFxEvidence[F[_]: MonadThrow: Clock](
+    operations: AccountOperationStorage.RetainedHistory[F],
+    allocations: CorporateActionAllocationStorage[F],
+    transferCosts: TransferCostStorage[F],
+    directory: InstrumentDirectory[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithPrecedingBar[F],
+    config: TaxConfig,
+    transferDisposals: TransferDisposalStorage[F],
+    transferLotOverrides: TransferLotOverrideStorage[F]
+  ): TaxServiceImpl[F] =
     new TaxServiceImpl(
       operations,
       allocations,

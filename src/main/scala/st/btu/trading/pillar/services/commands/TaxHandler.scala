@@ -27,7 +27,7 @@ final class TaxHandler[F[_]: Monad: Clock](
     for {
       year <- resolveYear(args.headOption)
       report <- taxService.annualReport(accountId, year)
-      _ <- Replies.reply(tgGateway, chatId, format(report))
+      _ <- Replies.reply(tgGateway, chatId, TaxReply.format(report))
     } yield ()
 
   private def resolveYear(arg: Option[String]): F[Int] =
@@ -36,7 +36,10 @@ final class TaxHandler[F[_]: Monad: Clock](
       case None => Replies.todayUtc[F].map(_.getYear)
     }
 
-  private def format(r: AnnualTaxReport): String = {
+}
+
+private[commands] object TaxReply {
+  def format(r: AnnualTaxReport): String = {
     val exemptLine = r.exemptGains.map(gains => s"Long-term exempt: ${Replies.scaled(gains)}")
     val lines = List(
       s"Tax estimate ${r.year} (${r.currency.value}) - not tax advice",

@@ -593,6 +593,38 @@ whose rate is not the conventional pair.
 
 See [`telegram-commands.md`](telegram-commands.md#tax) for `/tax (year)` and `/lots SYM`.
 
+## Account tax profiles
+
+`AccountTaxService` uses a consumer-provided profile and rate plan for each account.
+`Summary` produces annual figures in its target currency. `ConfiguredEstimate` also applies
+the configured liability rules when the inputs support an estimate. The service reads retained
+operations strictly before the request cut-off, together with stored instrument classifications,
+transfer costs, acquisition lots and disposal marks. It uses the same FIFO and annual
+contribution logic as `TaxService`.
+
+The service requires an instrument key for an executed operation that affects FIFO.
+It also requires a stored classification for the instruments on these operations and
+on nonzero instrument fees. Cash-only income and account-level fees may have no instrument.
+
+An annual report converts a realized gain's proceeds and costs on its disposal date. Other
+monetary contributions use their UTC operation date. The result carries the figures, the
+number of contributions each figure excludes, the dated rate evidence and any detected
+ledger warnings. A gain with any unavailable currency conversion is excluded in full.
+Unmatched quantities still outstanding and unpriced in-kind income are reported separately
+from FX gaps.
+
+`TaxFxPlan` requests each direct quote or the physical legs of a pivot conversion.
+`TaxFxRates` looks up the latest common stored date on or before the event date for the
+required legs of each currency pair. The unadjusted closes must come from the requested
+origin, be positive and fall within the configured maximum age. The same source and target
+use the same rate on a given date, including inside a gain with costs in several currencies.
+The rate division uses decimal128 precision. The selected dates are market data labels and the
+figures are indicative.
+
+Consumers can use `TaxCommandHandlers` to add account selectors with transport-specific
+access grants. The older `TaxService`, `TaxHandler` and `LotsHandler` also support fixed
+account deployments.
+
 ## Transfers out marked as disposals
 
 A `TransferDisposal` names an executed, instrument-bearing `security_out` with a negative quantity

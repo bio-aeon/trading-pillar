@@ -344,7 +344,7 @@ object TaxLots {
   private def quantitySum(quantities: Iterator[BigDecimal]): JBigDecimal =
     quantities.foldLeft(JBigDecimal.ZERO)((sum, quantity) => sum.add(quantity.bigDecimal))
 
-  private def changesLots(operation: AccountOperation): Boolean = operation.kind match {
+  private[tax] def changesLots(operation: AccountOperation): Boolean = operation.kind match {
     case OperationKind.Buy | OperationKind.SecurityIn =>
       operation.quantity.signum > 0
     case OperationKind.Sell | OperationKind.SecurityOut | OperationKind.StockDividend |

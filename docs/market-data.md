@@ -93,7 +93,12 @@ calls is the symbol Yahoo is asked for, which is the bot's ticker unless the set
 [Yahoo symbol](#yahoo-symbols-yahoosymbols).
 
 `YahooMarketDataSource[F[_]]` implements `MarketDataSource[F]` on top of `YahooApi[F]`, and
-`YahooSymbols[F]` (see [Yahoo symbols](#yahoo-symbols-yahoosymbols)):
+`YahooSymbols[F]` (see [Yahoo symbols](#yahoo-symbols-yahoosymbols)).
+
+`dailyBars` submits request bounds from UTC midnight on `since` to UTC midnight after `until`.
+`dailyBarsOnExchangeDates` uses the same bounds in the exchange time zone from Yahoo metadata.
+Use the exchange-date method to backfill individual dates or ranges identified by the stored bars'
+exchange calendar dates. Both methods apply the same validation and currency conversion.
 
 - **Metadata caching**: `YahooMetadata` is cached per Yahoo symbol, the one actually asked for, with
   a TTL (`DefaultMetadataTtl = 6.hours`); a cache miss or expiry triggers a fresh `api.metadata`

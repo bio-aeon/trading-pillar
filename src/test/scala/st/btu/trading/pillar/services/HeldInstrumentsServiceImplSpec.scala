@@ -265,7 +265,9 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
     records: List[BrokerInstrument] = Nil,
     metadata: Map[Ticker, InstrumentInfo] = Map.empty,
     directory: InstrumentDirectory[IO] = directoryOf(Nil),
-    router: IO[MarketDataSources[IO]] = servingBoth
+    router: IO[MarketDataSources[IO]] = servingBoth,
+    taxFxFor: AccountId => Option[TaxFxPlan] = _ => None,
+    listed: List[WatchlistItem] = Nil
   ): IO[Fixture] = {
     implicit val clock: Clock[IO] = McpFakes.clockAt(now)
     implicit val logs: Logs[IO, IO] = Logs.const[IO, IO](plainLogging)
@@ -275,7 +277,7 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
       costs <- TaxFakes.transferCostStorage(Map.empty)
       disposals <- TaxFakes.transferDisposalStorage(Map.empty)
       overrides <- TaxFakes.transferLotOverrideStorage(Map.empty)
-      watchlist <- MarketDataFakes.watchlistStorage()
+      watchlist <- MarketDataFakes.watchlistStorage(listed)
       settings <- MarketDataFakes.tickerSourceStorage()
       instruments <- MarketDataFakes.brokerInstrumentStorage(records)
       info <- MarketDataFakes.instrumentStorage(metadata)
@@ -292,7 +294,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
         disposals,
         overrides,
         instruments,
-        info
+        info,
+        taxFxFor
       )
     } yield Fixture(watchlist, settings, service)
   }
@@ -721,6 +724,42 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
 
       "rate tickers" >> {
         val dollars = RateTickerConfig(Set(Currency("USD")))
+
+        "include each account's tax legs alongside its portfolio rates and preserve disabled entries" >> {
+          val usd = Currency("USD")
+          val eur = Currency("EUR")
+          val rub = Currency("RUB")
+          val euroDollar = TaxFxSeries(eur, usd, Ticker("EURUSD=X"), SourceSetting.Yahoo(None))
+          val euroPlan = TaxFxPlan(
+            eur,
+            Some(usd),
+            5,
+            (base, quote) => Option.when(base == eur && quote == usd)(euroDollar)
+          )
+          val operations = List(paidIn(tinkoff, "USD"), paidIn(ibkr, "USD"))
+          val rates: AccountId => List[RateTickerConfig] =
+            id => if (id == tinkoff.id) List(RateTickerConfig(Set(rub))) else List(dollars)
+          val tax: AccountId => Option[TaxFxPlan] = id => Option.when(id == ibkr.id)(euroPlan)
+          val disabled = entry(ibkr, "EURUSD=X", enabled = false)
+          for {
+            fresh <- accountRateFixture(operations, rates, taxFxFor = tax)
+            _ <- fresh.service.addToWatchlists
+            added <- fresh.watchlist.items
+            existing <- accountRateFixture(
+              operations,
+              rates,
+              taxFxFor = tax,
+              listed = List(disabled)
+            )
+            _ <- existing.service.addToWatchlists
+            retained <- existing.watchlist.items
+          } yield {
+            added must contain(
+              exactly(rate(tinkoff, "USDRUB=X", "USD"), rate(ibkr, "EURUSD=X", "EUR"))
+            )
+            retained must contain(exactly(rate(tinkoff, "USDRUB=X", "USD"), disabled))
+          }
+        }
 
         "respect each account's independent reporting and tax aliases" >> {
           val reporting =
