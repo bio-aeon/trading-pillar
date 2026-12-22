@@ -46,7 +46,7 @@ jobs:
         run: sbt compile
 
       - name: Run tests with coverage
-        run: sbt coverage test
+        run: sbt -J-Xmx3g coverage test
 
       - name: Generate coverage report
         run: sbt coverageReport
