@@ -148,8 +148,7 @@ final case class ValuationPoint(date: LocalDate, value: BigDecimal, invested: Bi
 final case class ValuationSeries(accountId: AccountId, currency: Currency, points: Vector[ValuationPoint],
                                  unpricedInstruments: Set[String], unmappedInstruments: Set[InstrumentKey])
 final case class ValuationConfig(baseCurrency: Currency = Currency("RUB"), fxTickers: Map[Currency, Ticker] = Map.empty,
-                                 priceLookback: Int = 10, recomputeDays: Option[Int] = None,
-                                 tinkoffBondFaceValues: Vector[TinkoffBondFaceValue] = Vector.empty)
+                                 priceLookback: Int = 10, recomputeDays: Option[Int] = None)
 
 trait PortfolioValuationService[F[_]] {
   def dailySeries(accountId: AccountId, from: LocalDate, to: LocalDate): F[ValuationSeries]
@@ -179,9 +178,10 @@ the unchanged snapshot or report alongside maps of moving weighted-average cost 
 ordinary reporting methods do not load cost basis. The loader uses the retained operations and
 operator-entered acquisition details. A cost basis is absent when its history or required historical
 exchange rates cannot establish it, or when an optional basis input fails; an optional callback can
-report that failure. This does not affect valuation. The loader reads each currency's configured rate ticker against its fixed USD
-pivot, using the latest close on or before the acquisition date when positive; cross rates divide the two
-USD quotes. Supply its `fxTickers` map for currencies whose rate ticker differs from the default
+report that failure. The loader reads each currency's configured rate ticker against its fixed
+USD pivot. It applies the same Yahoo FX bar eligibility rule as valuation and uses the latest
+eligible close on or before acquisition when positive. Cross rates divide the two USD quotes.
+Supply its `fxTickers` map for currencies whose rate ticker differs from the default
 `<CCY>USD=X`. The snapshot joins a basis only when its quantity and currency match the holding.
 For a Tinkoff bond with an applicable face-value term, the basis is expressed in that term's
 currency on the snapshot date. Acquisition costs are converted at their acquisition dates.
@@ -237,14 +237,17 @@ currency on the snapshot date. Acquisition costs are converted at their acquisit
    for the same ticker are never mixed in or used as a fallback, so a ticker with no bars on its
    own source is unpriced rather than priced from the other one. A futures contract is the
    exception: it is valued at zero (see ["Futures"](#futures)). A Tinkoff bond close is a percentage
-   of its remaining face value. Supply dated `TinkoffBondFaceValue` terms for the held FIGI in
-   `ValuationConfig`. The intervals include both endpoints and must be disjoint for each FIGI.
+   of its remaining face value. Validate the dated terms with
+   `TinkoffBondFaceValue.validateSchedule` and pass the resulting schedule to a valuation factory
+   overload that takes `tinkoffBondFaceValues`. A validation error identifies the rejected term
+   or schedule. Intervals include both endpoints and must be disjoint for each FIGI.
    Valuation multiplies the percentage by the remaining face value applicable on the valuation
-   date after verifying that the quote belongs to the held bond. It uses the quote's FIGI when
-   available in matching metadata, or the held ticker and board when the resolved board matches.
-   The result is a clean price per bond in the face-value currency. An unresolved quote identity
-   or a missing face value leaves the bond unpriced. Valuation treats bond prices from other
-   sources as monetary prices.
+   date after verifying that the quote belongs to the held bond. Both price windows read bond
+   closes from the verified Tinkoff board. Within that origin, the stored FIGI must match when
+   present. Without a stored FIGI, the held ticker and board must match. The result is a clean
+   price per bond in the face-value currency. An unresolved quote identity or a missing face
+   value leaves the bond unpriced. Valuation treats bond prices from other sources as monetary
+   prices.
    The clean value excludes accrued coupon, which must be considered separately when comparing
    against a dirty price or a settlement amount.
 7. **Currency conversion**: a non-base-currency position or cash balance is converted with the
@@ -252,7 +255,9 @@ currency on the snapshot date. Acquisition costs are converted at their acquisit
    `config.fxTickers` names for the currency, otherwise the conventional `"<CCY><baseCurrency>=X"`
    pair (e.g. `"USDRUB=X"`). The rate ticker's bars are read like any other ticker's: from the
    source *that ticker* is configured to use (once per currency per call, over
-   `[from - priceLookback, to]`). A rate that a Tinkoff currency instrument carries, such as
+   `[from - priceLookback, to]`). Yahoo FX bars are eligible only when their unadjusted close lies
+   within the recorded low and high. An ineligible bar stays in storage and the preceding eligible
+   FX close is used within the price window. A rate that a Tinkoff currency instrument carries, such as
    `USD000UTSTOM` on the `CETS` board, is used by naming that ticker for the currency in
    `fxTickers` and setting the ticker to `SourceSetting.Tinkoff(Some(ClassCode("CETS")))`. With
    no FX rate on or before the date, that balance/position is **excluded** from `value` for that

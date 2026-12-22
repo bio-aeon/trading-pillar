@@ -3,7 +3,7 @@ package st.btu.trading.pillar.analytics
 import cats.Monad
 import st.btu.trading.pillar.gateways.MarketDataSources
 import st.btu.trading.pillar.models.domain.Currency
-import st.btu.trading.pillar.models.market.{Bar, Ticker}
+import st.btu.trading.pillar.models.market.{Bar, Source, Ticker}
 import st.btu.trading.pillar.storages.PriceHistoryStorage
 
 import java.time.LocalDate
@@ -16,6 +16,9 @@ import java.time.LocalDate
   * use.
   */
 object FxRates {
+
+  private[pillar] def isEligibleBar(bar: Bar): Boolean =
+    bar.source != Source.Yahoo || (bar.close >= bar.low && bar.close <= bar.high)
 
   /** The conventional ticker carrying the rate from `currency` to `baseCurrency`, e.g. `USDRUB=X`.
     */

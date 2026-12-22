@@ -300,7 +300,7 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
         instruments,
         info,
         taxFxFor,
-        faceValues
+        TinkoffBondFaceValue.validateSchedule(faceValues).fold(throw _, identity)
       )
     } yield Fixture(watchlist, settings, service)
   }

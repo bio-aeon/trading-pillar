@@ -719,8 +719,8 @@ once. A currency whose rate ticker has no bars, because its source cannot serve 
 the valuation and in the tax estimate, and the sync of that ticker fails, which raises the failure
 alert the sync has for any ticker.
 
-When wiring `HeldInstrumentsServiceImpl.createForAccountRates`, pass the
-`tinkoffBondFaceValues` used by valuation. The step adds rate tickers for the face-value currencies
+When wiring `HeldInstrumentsServiceImpl.createForAccountRates`, pass the same validated
+`tinkoffBondFaceValues` schedule as valuation. The step adds rate tickers for the face-value currencies
 of Tinkoff-sourced bonds in the account's retained operations, including bonds it no longer holds.
 
 Known limits:

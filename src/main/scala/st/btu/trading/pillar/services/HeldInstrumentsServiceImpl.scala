@@ -37,12 +37,10 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
   transferLotOverrides: Option[TransferLotOverrideStorage[F]],
   accountRates: Option[HeldInstrumentsServiceImpl.AccountRateInputs[F]],
   taxFxFor: AccountId => Option[TaxFxPlan],
-  tinkoffBondFaceValues: Vector[TinkoffBondFaceValue]
+  tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule
 )(implicit F: MonadThrow[F], clock: Clock[F])
     extends HeldInstrumentsService[F] {
   import HeldInstrumentsServiceImpl.*
-
-  private val bondCurrencies = tinkoffBondFaceValues.groupMap(_.figi)(_.currency)
 
   def addToWatchlists: F[Unit] =
     for {
@@ -136,12 +134,14 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
       candidates = instruments.filter(instrument =>
         instrument.instrument.broker == Broker.Tinkoff &&
           instrument.instrumentType.equalsIgnoreCase(BondInstrumentType) &&
-          bondCurrencies.contains(instrument.instrument.id)
+          tinkoffBondFaceValues.forFigi(instrument.instrument.id).nonEmpty
       )
       faceCurrencies <- candidates
         .traverse { instrument =>
           MarketDataSources.sourceOf(sources, instrument.ticker).map { source =>
-            if (source == Source.Tinkoff) bondCurrencies(instrument.instrument.id) else Vector.empty
+            if (source == Source.Tinkoff)
+              tinkoffBondFaceValues.forFigi(instrument.instrument.id).map(_.currency)
+            else Vector.empty
           }
         }
         .map(_.flatten.toSet)
@@ -514,7 +514,7 @@ object HeldInstrumentsServiceImpl {
       brokerInstruments,
       instrumentMetadata,
       taxFxFor,
-      Vector.empty
+      TinkoffBondFaceValue.Schedule.empty
     )
 
   /** Also discovers the physical rate series required by each account's tax conversion plan and the
@@ -534,7 +534,7 @@ object HeldInstrumentsServiceImpl {
     brokerInstruments: BrokerInstrumentStorage[F],
     instrumentMetadata: InstrumentStorage[F],
     taxFxFor: AccountId => Option[TaxFxPlan],
-    tinkoffBondFaceValues: Vector[TinkoffBondFaceValue]
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     make(
       accounts,
@@ -565,7 +565,7 @@ object HeldInstrumentsServiceImpl {
     transferLotOverrides: Option[TransferLotOverrideStorage[F]],
     accountRates: Option[AccountRateInputs[F]],
     taxFxFor: AccountId => Option[TaxFxPlan] = _ => None,
-    tinkoffBondFaceValues: Vector[TinkoffBondFaceValue] = Vector.empty
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule = TinkoffBondFaceValue.Schedule.empty
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     logs
       .forService[HeldInstrumentsService[F]]

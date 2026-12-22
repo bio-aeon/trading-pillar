@@ -186,6 +186,11 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
       ZonedDateTime.now
     )
 
+  private def verifiedFaceValues(
+    terms: Vector[TinkoffBondFaceValue]
+  ): TinkoffBondFaceValue.Schedule =
+    TinkoffBondFaceValue.validateSchedule(terms).fold(error => throw error, identity)
+
   // `directory` is what the broker knows by instrument id; `instruments` is the metadata stored
   // per ticker; `settings` set individual tickers to a source, the rest use the default, Yahoo.
   private def buildService(
@@ -194,7 +199,8 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
     instruments: Map[Ticker, InstrumentInfo] = Map.empty,
     bars: List[Bar] = Nil,
     settings: List[TickerSource] = Nil,
-    config: ValuationConfig = ValuationConfig()
+    config: ValuationConfig = ValuationConfig(),
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule = TinkoffBondFaceValue.Schedule.empty
   ): IO[PortfolioValuationService[IO]] =
     for {
       opStorage <- AnalyticsFakes.accountOperationStorage(ops)
@@ -222,7 +228,8 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
         instrumentStorage,
         sources,
         priceHistory,
-        config
+        config,
+        tinkoffBondFaceValues
       )
 
   "PortfolioValuationServiceImpl" >> {
@@ -277,8 +284,9 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
             instruments,
             sources,
             prices,
-            ValuationConfig(tinkoffBondFaceValues = terms),
-            loader
+            ValuationConfig(),
+            verifiedFaceValues(terms),
+            Some(loader)
           )
           snapshot <- service.positionsWithCostBasis(accountId, first)
           report <- service.reportWithCostBasis(accountId, first, second, Set(first, second))
@@ -291,6 +299,57 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
             .find(_.date == second)
             .flatMap(_.positions.head.currency) must beSome(rub)
           report.movingWeightedAverageCostBasis(second).get(key) must beSome(BigDecimal(4000))
+        }
+      }
+      "uses the same eligible Yahoo rate for valuation and acquisition cost" >> {
+        val day = LocalDate.of(2023, 3, 16)
+        val ticker = Ticker("STOCK")
+        val id = "STOCK1"
+        val rubUsd = Ticker("RUBUSD=X")
+        val eligibleRate = BigDecimal("0.013")
+        val invalid = bar(rubUsd, day, BigDecimal("0.2")).copy(
+          low = BigDecimal("0.012"),
+          high = BigDecimal("0.014"),
+          adjClose = eligibleRate
+        )
+        val funded = BigDecimal(1000)
+        for {
+          operations <- AnalyticsFakes.accountOperationStorage(
+            List(deposit(day, funded), buy(day, id, quantity = 2, cost = funded))
+          )
+          directory <- MarketDataFakes.instrumentDirectory(
+            List(brokerInstrument(id, ticker, currency = "USD"))
+          )
+          instruments <- MarketDataFakes.instrumentStorage()
+          prices <- MarketDataFakes.priceHistoryStorage(
+            List(
+              bar(rubUsd, day.minusDays(2), eligibleRate),
+              invalid.copy(date = day.minusDays(1)),
+              invalid,
+              bar(ticker, day, 9)
+            )
+          )
+          sources <- MarketDataFakes.marketDataSources()
+          allocations <- TaxFakes.corporateActionAllocationStorage()
+          costs <- TaxFakes.transferCostStorage()
+          overrides <- TaxFakes.transferLotOverrideStorage()
+          disposals <- TaxFakes.transferDisposalStorage()
+          loader = MovingWeightedAverageCostBasisLoader
+            .create[IO](allocations, costs, overrides, disposals, sources, prices, Map.empty)
+          service = PortfolioValuationServiceImpl.createReporting[IO](
+            operations,
+            directory,
+            instruments,
+            sources,
+            prices,
+            ValuationConfig(baseCurrency = usd),
+            loader
+          )
+          report <- service.reportWithCostBasis(accountId, day, day, Set(day))
+        } yield {
+          report.report.series.points.head.invested must_== BigDecimal(13)
+          report.movingWeightedAverageCostBasis(day).get(instrumentKey(id)) must
+            beSome(BigDecimal("6.5"))
         }
       }
       "uses the preceding historical cross rate in the instrument currency without a market price" >> {
@@ -413,7 +472,7 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
               ),
               bars = List(bar(ticker, day, 60, Source.Tinkoff)),
               settings = List(TickerSource(ticker, origin)),
-              config = ValuationConfig(tinkoffBondFaceValues = terms)
+              tinkoffBondFaceValues = verifiedFaceValues(terms)
             )
             result <- service.positionsAsOf(accountId, day)
           } yield result
@@ -448,7 +507,7 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
               bar(usdRub, second, 90)
             ),
             settings = List(TickerSource(bond, SourceSetting.Tinkoff(None))),
-            config = ValuationConfig(tinkoffBondFaceValues = terms)
+            tinkoffBondFaceValues = verifiedFaceValues(terms)
           )
           series <- service.dailySeries(accountId, first, second)
           snapshot <- service.positionsAsOf(accountId, second)
@@ -495,7 +554,7 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
               TickerSource(bond, SourceSetting.Tinkoff(None)),
               TickerSource(stock, SourceSetting.Tinkoff(None))
             ),
-            config = ValuationConfig(tinkoffBondFaceValues = terms)
+            tinkoffBondFaceValues = verifiedFaceValues(terms)
           )
           series <- service.dailySeries(accountId, first, second)
           snapshot <- service.positionsAsOf(accountId, second)
@@ -511,9 +570,72 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
           snapshot.unpriced must_== 1
         }
       }
+
+      "use only recent closes from the verified board in the bounded price window" >> {
+        val day = LocalDate.of(2026, 3, 1)
+        val ticker = Ticker("BOND")
+        val figi = BrokerInstrumentId("BOND1")
+        val bond = brokerInstrument(figi.value, ticker, instrumentType = BondInstrumentType)
+        val origin = SourceSetting.Tinkoff(Some(defaultBoard))
+        val otherOrigin = SourceSetting.Tinkoff(Some(ClassCode("TQCB")))
+        val faceValues =
+          verifiedFaceValues(Vector(TinkoffBondFaceValue(figi, rub, BigDecimal(1000), day, day)))
+        val config = ValuationConfig(priceLookback = 1)
+        for {
+          operations <- AnalyticsFakes.accountOperationStorage(
+            List(buy(day, figi.value, quantity = 2, cost = 0))
+          )
+          directory <- MarketDataFakes.instrumentDirectory(List(bond))
+          instruments <- MarketDataFakes.instrumentStorage(
+            Map(ticker -> info(ticker, origin = origin).copy(figi = Some(figi.value)))
+          )
+          prices <- MarketDataFakes.priceHistoryStorage()
+          _ <- prices.upsertBarsAtOrigin(
+            origin,
+            List(bar(ticker, day.minusDays(2), 50, Source.Tinkoff))
+          )
+          _ <- prices.upsertBarsAtOrigin(otherOrigin, List(bar(ticker, day, 90, Source.Tinkoff)))
+          sources <- MarketDataFakes.marketDataSources(
+            tinkoff = Some(boards),
+            settings = List(TickerSource(ticker, origin))
+          )
+          service = PortfolioValuationServiceImpl
+            .create[IO](operations, directory, instruments, sources, prices, config, faceValues)
+          unpriced <- service.dailySeries(accountId, day, day)
+          _ <- prices.upsertBarsAtOrigin(
+            origin,
+            List(bar(ticker, day.minusDays(1), 60, Source.Tinkoff))
+          )
+          matched <- service.positionsAsOf(accountId, day)
+        } yield {
+          unpriced.unpricedInstruments must_== Set(ticker.value)
+          matched.positions.head.price must beSome(BigDecimal(600))
+          matched.total must_== BigDecimal(1200)
+        }
+      }
     }
 
     "dailySeries" >> {
+
+      "uses the preceding Yahoo FX close when the latest lies outside its bar range" >> {
+        val day = LocalDate.of(2023, 3, 16)
+        val previous = day.minusDays(1)
+        val rubUsd = Ticker("RUBUSD=X")
+        val invalid = bar(rubUsd, day, BigDecimal("0.2"))
+          .copy(low = BigDecimal("0.012"), high = BigDecimal("0.014"))
+        for {
+          service <- buildService(
+            List(deposit(day, 1000)),
+            bars = List(bar(rubUsd, previous, BigDecimal("0.013")), invalid),
+            config = ValuationConfig(baseCurrency = usd)
+          )
+          series <- service.dailySeries(accountId, day, day)
+        } yield {
+          series.points.head.value must_== BigDecimal(13)
+          series.points.head.invested must_== BigDecimal(13)
+          series.points.head.cashFlow must_== BigDecimal(13)
+        }
+      }
 
       "keeps a replayed day's value equal to its rolling-window value" >> {
         val start = LocalDate.of(2026, 1, 1)

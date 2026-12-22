@@ -38,8 +38,8 @@ import scala.collection.mutable
 //  - An instrument is mapped to its ticker by the InstrumentDirectory. The ticker's bars come only
 //    from the source the ticker is configured to use, never from another source as a fallback, and
 //    so do the bars of an FX rate ticker.
-//  - A position's price currency is the one InstrumentStorage holds for its ticker, when that was
-//    read from the ticker's configured source, else the broker's currency for the instrument.
+//  - A position's price currency comes from an applicable bond face value, the stored metadata
+//    for its price series, or the broker's instrument record.
 //  - A position's day return compares its last close on or before the date with the close of the
 //    bar before it. A snapshot's day change sums quantity * (last close - previous close) over the
 //    positions with both a value and a day return, converted at the rate their value used. A
@@ -59,11 +59,14 @@ final class PortfolioValuationServiceImpl[F[_]] private (
   instruments: InstrumentStorage[F],
   sources: MarketDataSources[F],
   priceHistory: PriceHistoryStorage[F],
-  resolveOrigin: (Ticker, Source) => F[Option[SourceSetting]],
-  metadataMatches: (Source, Option[SourceSetting], InstrumentInfo) => Boolean,
-  tickerBars: (Ticker, Source, Option[SourceSetting], LocalDate, LocalDate) => F[Vector[Bar]],
+  resolvePrices: (
+    BrokerInstrument,
+    SourceSetting
+  ) => F[Option[PortfolioValuationServiceImpl.PriceSeries]],
+  readBars: (PortfolioValuationServiceImpl.PriceSeries, LocalDate, LocalDate) => F[Vector[Bar]],
   acceptsClose: (LocalDate, LocalDate) => Boolean,
   config: ValuationConfig,
+  bondFaceValues: TinkoffBondFaceValue.Schedule,
   costBasis: Option[MovingWeightedAverageCostBasisLoader[F]]
 )(implicit F: Monad[F])
     extends PortfolioValuationService[F] {
@@ -230,29 +233,8 @@ final class PortfolioValuationServiceImpl[F[_]] private (
         for {
           stored <- instruments.find(broker.ticker)
           setting <- sources.settingFor(broker.ticker)
-          source = setting.source
-          origin <- resolveOrigin(broker.ticker, source)
-          bondOrigin <- (origin, setting) match {
-            case (None, explicit @ SourceSetting.Tinkoff(Some(_))) =>
-              F.pure(Option[SourceSetting](explicit))
-            case (None, SourceSetting.Tinkoff(None))
-                if broker.instrument.broker == Broker.Tinkoff &&
-                  broker.instrumentType.equalsIgnoreCase(BondInstrumentType) &&
-                  sources.serves(Source.Tinkoff) =>
-              sources.forTicker(broker.ticker).map(adapter => Option(adapter.origin))
-            case _ => F.pure(origin)
-          }
-        } yield Some(
-          HeldInstrument.of(
-            broker,
-            source,
-            origin,
-            stored.filter(metadataMatches(source, origin, _)),
-            bondOrigin,
-            stored,
-            config.bondFaceValuesByFigi.getOrElse(broker.instrument.id, Vector.empty)
-          )
-        )
+          prices <- resolvePrices(broker, setting)
+        } yield Some(HeldInstrument.of(broker, setting.source, stored, prices, bondFaceValues))
     }
 
   private def neededCurrencies(
@@ -264,19 +246,16 @@ final class PortfolioValuationServiceImpl[F[_]] private (
     (cashCurrencies ++ positionCurrencies) - config.baseCurrency
   }
 
-  // One load per ticker, although a ticker held on two boards has two instrument keys.
   private def loadTickerBars(
     held: Iterable[HeldInstrument],
     lookbackFrom: LocalDate,
     to: LocalDate
-  ): F[Map[Ticker, Vector[Bar]]] =
-    held
-      .map(h => h.ticker -> (h.source, h.origin))
-      .toMap
+  ): F[Map[PriceSeries, Vector[Bar]]] =
+    held.iterator
+      .flatMap(_.prices)
       .toVector
-      .traverse { case (ticker, (source, origin)) =>
-        tickerBars(ticker, source, origin, lookbackFrom, to).map(ticker -> _)
-      }
+      .distinct
+      .traverse(series => readBars(series, lookbackFrom, to).map(series -> _))
       .map(_.toMap)
 
   private def loadFxBars(
@@ -290,7 +269,7 @@ final class PortfolioValuationServiceImpl[F[_]] private (
         for {
           source <- MarketDataSources.sourceOf(sources, ticker)
           bars <- ConfiguredBars.loadFrom(priceHistory, source, ticker, lookbackFrom, to)
-        } yield ccy -> RateSeries(ticker, source, bars)
+        } yield ccy -> RateSeries(ticker, source, bars.filter(FxRates.isEligibleBar))
       }
       .map(_.toMap)
 
@@ -510,10 +489,8 @@ final class PortfolioValuationServiceImpl[F[_]] private (
   ): (Currency, Option[LatestCloses]) = {
     val closes = closesFor(held, date, ctx)
     val monetaryCloses = if (held.usesBondPoints) {
-      val face = held.bondFaceValueOn(date)
       for {
-        nominal <- face
-        if held.bondIdentityVerified
+        nominal <- held.bondFaceValueOn(date)
         quoted <- closes.filter(_.last.signum > 0)
       } yield quoted.scaledBy(BigDecimal(nominal.faceValue.bigDecimal.movePointLeft(PercentScale)))
     } else closes
@@ -525,7 +502,7 @@ final class PortfolioValuationServiceImpl[F[_]] private (
     date: LocalDate,
     ctx: PricingContext
   ): Option[LatestCloses] =
-    ctx.tickerBars.get(held.ticker).flatMap { bars =>
+    held.prices.flatMap(ctx.tickerBars.get).flatMap { bars =>
       val from = ctx.lookbackFrom(date)
       latestCloses(bars, date, from).filter(c => acceptsClose(c.date, from))
     }
@@ -625,6 +602,21 @@ object PortfolioValuationServiceImpl {
     (AccountId, LocalDate, LocalDate) => F[Vector[AccountOperation]]
   private type Conversion = (BigDecimal, Currency) => Option[BigDecimal]
 
+  private enum PriceSeries {
+    case BySource(ticker: Ticker, source: Source)
+    case AtOrigin(ticker: Ticker, origin: SourceSetting)
+
+    def matchesMetadata(info: InstrumentInfo): Boolean =
+      this match {
+        case BySource(_, source) => info.origin.source == source
+        case AtOrigin(_, origin) => info.origin == origin
+      }
+  }
+
+  private enum PriceWindow {
+    case Bounded, RetainedCloses
+  }
+
   private def bounded[F[_]](operations: AccountOperationStorage[F]): OperationLoad[F] =
     (accountId, from, to) =>
       operations.operations(
@@ -700,16 +692,14 @@ object PortfolioValuationServiceImpl {
   private final class HeldInstrument private (
     broker: BrokerInstrument,
     val source: Source,
-    val origin: Option[SourceSetting],
     info: Option[InstrumentInfo],
-    val bondIdentityVerified: Boolean,
+    val prices: Option[PriceSeries],
     bondFaceValues: Vector[TinkoffBondFaceValue]
   ) {
     def ticker: Ticker = broker.ticker
     def currency: Currency =
       if (broker.isFuture) broker.currency else info.fold(broker.currency)(_.currency)
-    val usesBondPoints: Boolean =
-      source == Source.Tinkoff && broker.instrumentType.equalsIgnoreCase(BondInstrumentType)
+    def usesBondPoints: Boolean = isBondPoints(broker, source)
     def priceCurrencies: Iterator[Currency] =
       Iterator.single(currency) ++ bondFaceValues.iterator.map(_.currency)
     def bondFaceValueOn(date: LocalDate): Option[TinkoffBondFaceValue] =
@@ -726,39 +716,47 @@ object PortfolioValuationServiceImpl {
 
   private object HeldInstrument {
 
-    // Metadata read from another source describes the instrument as that source does, in another
-    // currency perhaps, so it counts as missing.
     def of(
       broker: BrokerInstrument,
       source: Source,
-      origin: Option[SourceSetting],
       stored: Option[InstrumentInfo],
-      bondOrigin: Option[SourceSetting],
-      rawInfo: Option[InstrumentInfo],
-      bondFaceValues: Vector[TinkoffBondFaceValue]
+      prices: Option[PriceSeries],
+      bondFaceValues: TinkoffBondFaceValue.Schedule
     ): HeldInstrument = {
       val terms =
-        if (
-          broker.instrument.broker == Broker.Tinkoff && source == Source.Tinkoff &&
-          broker.instrumentType.equalsIgnoreCase(BondInstrumentType)
-        ) bondFaceValues
+        if (isBondPoints(broker, source) && broker.instrument.broker == Broker.Tinkoff)
+          bondFaceValues.forFigi(broker.instrument.id)
         else Vector.empty
-      val bondIdentityVerified = bondOrigin match {
-        case Some(setting @ SourceSetting.Tinkoff(Some(board))) =>
-          rawInfo.filter(_.origin == setting) match {
-            case Some(info) if info.ticker != broker.ticker => false
-            case Some(info) if info.figi.isDefined => info.figi.contains(broker.instrument.id.value)
-            case _ => broker.classCode.contains(board)
+      val verified =
+        if (isBondPoints(broker, source))
+          prices.filter {
+            case PriceSeries.AtOrigin(_, origin @ SourceSetting.Tinkoff(Some(board))) =>
+              matchesBond(broker, board, stored.filter(_.origin == origin))
+            case PriceSeries.AtOrigin(_, _) | PriceSeries.BySource(_, _) => false
           }
-        case _ => false
-      }
-      new HeldInstrument(broker, source, origin, stored, bondIdentityVerified, terms)
+        else prices
+      val info = stored.filter(item => verified.exists(_.matchesMetadata(item)))
+      new HeldInstrument(broker, source, info, verified, terms)
     }
+
+    private def matchesBond(
+      broker: BrokerInstrument,
+      board: ClassCode,
+      metadata: Option[InstrumentInfo]
+    ): Boolean =
+      metadata match {
+        case Some(info) if info.ticker != broker.ticker => false
+        case Some(info) if info.figi.isDefined => info.figi.contains(broker.instrument.id.value)
+        case _ => broker.classCode.contains(board)
+      }
   }
+
+  private def isBondPoints(broker: BrokerInstrument, source: Source): Boolean =
+    source == Source.Tinkoff && broker.instrumentType.equalsIgnoreCase(BondInstrumentType)
 
   private final case class PricingContext(
     held: Map[InstrumentKey, HeldInstrument],
-    tickerBars: Map[Ticker, Vector[Bar]],
+    tickerBars: Map[PriceSeries, Vector[Bar]],
     fxBars: Map[Currency, RateSeries],
     baseCurrency: Currency,
     lookbackFrom: LocalDate => LocalDate
@@ -828,6 +826,28 @@ object PortfolioValuationServiceImpl {
   ): PortfolioValuationService[F] =
     withPriceWindow(bounded(operations), directory, instruments, sources, priceHistory, config)
 
+  /** Values Tinkoff bond percentage quotes inside the price window using verified price origins. */
+  def create[F[_]: MonadThrow](
+    operations: AccountOperationStorage[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig,
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule
+  ): PortfolioValuationService[F] =
+    withOriginPrices(
+      bounded(operations),
+      directory,
+      instruments,
+      sources,
+      priceHistory,
+      config,
+      PriceWindow.Bounded,
+      tinkoffBondFaceValues,
+      None
+    )
+
   /** Values the complete retained ledger and builds snapshots using the normal price window. */
   def createReporting[F[_]: Monad](
     operations: AccountOperationStorage.RetainedHistory[F],
@@ -863,6 +883,33 @@ object PortfolioValuationServiceImpl {
       )
     )
 
+  /** Values the retained ledger with verified Tinkoff bond quotes inside the price window. Supply a
+    * cost-basis loader to include acquisition costs in snapshots.
+    */
+  def createReporting[F[_]: MonadThrow](
+    operations: AccountOperationStorage.RetainedHistory[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig,
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule,
+    costBasis: Option[MovingWeightedAverageCostBasisLoader[F]] = None
+  ): PortfolioValuationService.CostBasisReporting[F] =
+    costBasisReporting(
+      withOriginPrices(
+        retained(operations),
+        directory,
+        instruments,
+        sources,
+        priceHistory,
+        config,
+        PriceWindow.Bounded,
+        tinkoffBondFaceValues,
+        costBasis
+      )
+    )
+
   private def withPriceWindow[F[_]: Monad](
     operations: OperationLoad[F],
     directory: InstrumentDirectory[F],
@@ -878,12 +925,16 @@ object PortfolioValuationServiceImpl {
       instruments,
       sources,
       priceHistory,
-      (_, _) => Monad[F].pure(None),
-      (source, _, info) => info.origin.source == source,
-      (ticker, source, _, from, to) =>
-        ConfiguredBars.loadFrom(priceHistory, source, ticker, from, to),
+      (broker, setting) => Monad[F].pure(Some(PriceSeries.BySource(broker.ticker, setting.source))),
+      (series, from, to) =>
+        series match {
+          case PriceSeries.BySource(ticker, source) =>
+            ConfiguredBars.loadFrom(priceHistory, source, ticker, from, to)
+          case PriceSeries.AtOrigin(_, _) => Monad[F].pure(Vector.empty)
+        },
       (date, from) => !date.isBefore(from),
       config,
+      TinkoffBondFaceValue.Schedule.empty,
       costBasis
     )
 
@@ -897,6 +948,26 @@ object PortfolioValuationServiceImpl {
     config: ValuationConfig
   ): PortfolioValuationService[F] =
     withRetainedCloses(bounded(operations), directory, instruments, sources, priceHistory, config)
+
+  /** Values Tinkoff bond percentage quotes using verified closes, including earlier ones. */
+  def createWithPrecedingBar[F[_]: MonadThrow](
+    operations: AccountOperationStorage[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig,
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule
+  ): PortfolioValuationService[F] =
+    withRetainedCloses(
+      bounded(operations),
+      directory,
+      instruments,
+      sources,
+      priceHistory,
+      config,
+      tinkoffBondFaceValues = tinkoffBondFaceValues
+    )
 
   /** Values the complete retained ledger and uses the preceding retained bar at the exact origin.
     */
@@ -941,6 +1012,32 @@ object PortfolioValuationServiceImpl {
       )
     )
 
+  /** Values the retained ledger with verified Tinkoff bond quotes and retained closes. Supply a
+    * cost-basis loader to include acquisition costs in snapshots.
+    */
+  def createReportingWithPrecedingBar[F[_]: MonadThrow](
+    operations: AccountOperationStorage.RetainedHistory[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig,
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule,
+    costBasis: Option[MovingWeightedAverageCostBasisLoader[F]] = None
+  ): PortfolioValuationService.CostBasisReporting[F] =
+    costBasisReporting(
+      withRetainedCloses(
+        retained(operations),
+        directory,
+        instruments,
+        sources,
+        priceHistory,
+        config,
+        costBasis,
+        tinkoffBondFaceValues
+      )
+    )
+
   private def withRetainedCloses[F[_]: MonadThrow](
     operations: OperationLoad[F],
     directory: InstrumentDirectory[F],
@@ -948,30 +1045,75 @@ object PortfolioValuationServiceImpl {
     sources: MarketDataSources[F],
     priceHistory: PriceHistoryStorage.WithOrigin[F],
     config: ValuationConfig,
-    costBasis: Option[MovingWeightedAverageCostBasisLoader[F]] = None
+    costBasis: Option[MovingWeightedAverageCostBasisLoader[F]] = None,
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule = TinkoffBondFaceValue.Schedule.empty
   ): PortfolioValuationServiceImpl[F] =
+    withOriginPrices(
+      operations,
+      directory,
+      instruments,
+      sources,
+      priceHistory,
+      config,
+      PriceWindow.RetainedCloses,
+      tinkoffBondFaceValues,
+      costBasis
+    )
+
+  private def withOriginPrices[F[_]: MonadThrow](
+    operations: OperationLoad[F],
+    directory: InstrumentDirectory[F],
+    instruments: InstrumentStorage[F],
+    sources: MarketDataSources[F],
+    priceHistory: PriceHistoryStorage.WithOrigin[F],
+    config: ValuationConfig,
+    window: PriceWindow,
+    tinkoffBondFaceValues: TinkoffBondFaceValue.Schedule,
+    costBasis: Option[MovingWeightedAverageCostBasisLoader[F]]
+  ): PortfolioValuationServiceImpl[F] = {
+    val F = MonadThrow[F]
+    def atAdapterOrigin(ticker: Ticker, source: Source): F[Option[PriceSeries]] =
+      if (!sources.serves(source)) F.pure(None)
+      else
+        F.handleErrorWith(sources.forTicker(ticker).map { adapter =>
+          val origin = adapter.origin
+          Option.when(origin.source == source)(PriceSeries.AtOrigin(ticker, origin))
+        }) {
+          case MarketDataError.SourceNotConfigured(_) => F.pure(None)
+          case error => F.raiseError(error)
+        }
+
+    def resolve(broker: BrokerInstrument, setting: SourceSetting): F[Option[PriceSeries]] =
+      window match {
+        case PriceWindow.RetainedCloses => atAdapterOrigin(broker.ticker, setting.source)
+        case PriceWindow.Bounded if isBondPoints(broker, setting.source) =>
+          setting match {
+            case explicit @ SourceSetting.Tinkoff(Some(_)) =>
+              F.pure(Some(PriceSeries.AtOrigin(broker.ticker, explicit)))
+            case _ => atAdapterOrigin(broker.ticker, setting.source)
+          }
+        case PriceWindow.Bounded =>
+          F.pure(Some(PriceSeries.BySource(broker.ticker, setting.source)))
+      }
+
     new PortfolioValuationServiceImpl[F](
       operations,
       directory,
       instruments,
       sources,
       priceHistory,
-      (ticker, source) =>
-        if (!sources.serves(source)) MonadThrow[F].pure(None)
-        else
-          MonadThrow[F].handleErrorWith(sources.forTicker(ticker).map(s => Some(s.origin))) {
-            case MarketDataError.SourceNotConfigured(_) => MonadThrow[F].pure(None)
-            case error => MonadThrow[F].raiseError(error)
-          },
-      (_, origin, info) => origin.contains(info.origin),
-      (ticker, _, origin, from, to) =>
-        origin match {
-          case Some(value) =>
-            priceHistory.barsWithPrecedingBarAtOrigin(ticker, value, from, to).map(_.toVector)
-          case None => MonadThrow[F].pure(Vector.empty)
+      resolve,
+      (series, from, to) =>
+        series match {
+          case PriceSeries.AtOrigin(ticker, origin) =>
+            priceHistory.barsWithPrecedingBarAtOrigin(ticker, origin, from, to).map(_.toVector)
+          case PriceSeries.BySource(ticker, source) =>
+            ConfiguredBars.loadFrom(priceHistory, source, ticker, from, to)
         },
-      (_, _) => true,
+      (date, from) => window == PriceWindow.RetainedCloses || !date.isBefore(from),
       config,
+      tinkoffBondFaceValues,
       costBasis
     )
+  }
 }

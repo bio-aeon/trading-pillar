@@ -7,7 +7,7 @@ import cats.syntax.traverse.*
 import st.btu.trading.pillar.analytics.FxRates
 import st.btu.trading.pillar.gateways.MarketDataSources
 import st.btu.trading.pillar.models.domain.{AccountId, AccountOperation, Currency, InstrumentKey}
-import st.btu.trading.pillar.models.market.Ticker
+import st.btu.trading.pillar.models.market.{Bar, Source, Ticker}
 import st.btu.trading.pillar.storages.*
 import st.btu.trading.pillar.tax.MovingWeightedAverageCostBasis
 import st.btu.trading.pillar.strategy.indicators.Indicators.divide
@@ -70,8 +70,8 @@ final class MovingWeightedAverageCostBasisLoader[F[_]] private (
             FxRates.rateTicker(ccy, MovingWeightedAverageCostBasisLoader.FxPivotCurrency, fxTickers)
           for {
             source <- MarketDataSources.sourceOf(sources, ticker)
-            values <- priceHistory.barsWithPrecedingBar(ticker, source, from, through)
-          } yield ccy -> values.toVector.sortBy(_.date.toEpochDay)
+            values <- loadEligibleBars(ticker, source, from, through)
+          } yield ccy -> values
         }
         .map(_.toMap)
       quote = (ccy: Currency, date: LocalDate) =>
@@ -104,6 +104,33 @@ final class MovingWeightedAverageCostBasisLoader[F[_]] private (
     } yield results.foldLeft(
       Map.empty[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]
     )(_ ++ _)
+
+  private def loadEligibleBars(
+    ticker: Ticker,
+    source: Source,
+    from: LocalDate,
+    through: LocalDate
+  ): F[Vector[Bar]] =
+    for {
+      values <- priceHistory.barsWithPrecedingBar(ticker, source, from, through)
+      preceding = values.find(_.date.isBefore(from))
+      older <- preceding match {
+        case Some(bar) if !FxRates.isEligibleBar(bar) =>
+          precedingEligible(ticker, source, bar.date)
+        case _ => F.pure(Option.empty[Bar])
+      }
+    } yield (values.filter(FxRates.isEligibleBar) ++ older).toVector.sortBy(_.date.toEpochDay)
+
+  private def precedingEligible(ticker: Ticker, source: Source, before: LocalDate): F[Option[Bar]] =
+    F.tailRecM(before) { date =>
+      priceHistory.barsWithPrecedingBar(ticker, source, date, date).map { bars =>
+        bars.filter(_.date.isBefore(date)).maxByOption(_.date.toEpochDay) match {
+          case Some(bar) if FxRates.isEligibleBar(bar) => Right(Some(bar))
+          case Some(bar) => Left(bar.date)
+          case None => Right(None)
+        }
+      }
+    }
 }
 
 object MovingWeightedAverageCostBasisLoader {
