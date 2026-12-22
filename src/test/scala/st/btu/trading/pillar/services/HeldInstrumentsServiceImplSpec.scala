@@ -4,9 +4,11 @@ import cats.data.NonEmptyList
 import cats.effect.testing.specs2.CatsEffect
 import cats.effect.{Clock, IO, Ref}
 import org.specs2.mutable.Specification
+import st.btu.trading.pillar.analytics.portfolio.TinkoffBondFaceValue
 import st.btu.trading.pillar.gateways.{InstrumentDirectory, MarketDataSources}
 import st.btu.trading.pillar.models.Account
 import st.btu.trading.pillar.models.domain.*
+import st.btu.trading.pillar.models.domain.BrokerInstrumentId.value
 import st.btu.trading.pillar.models.market.*
 import st.btu.trading.pillar.storages.{AccountStorage, TickerSourceStorage, WatchlistStorage}
 import st.btu.trading.pillar.tax.*
@@ -24,6 +26,7 @@ import java.time.{Instant, LocalDate, ZoneOffset, ZonedDateTime}
 
 class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
 
+  private val BondInstrumentType = "bond"
   private val created = ZonedDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC)
   private val tinkoff = Account(AccountId(1), "tinkoff", Broker.Tinkoff, created)
   private val ibkr = Account(AccountId(2), "ibkr", Broker.Ibkr, created)
@@ -267,7 +270,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
     directory: InstrumentDirectory[IO] = directoryOf(Nil),
     router: IO[MarketDataSources[IO]] = servingBoth,
     taxFxFor: AccountId => Option[TaxFxPlan] = _ => None,
-    listed: List[WatchlistItem] = Nil
+    listed: List[WatchlistItem] = Nil,
+    faceValues: Vector[TinkoffBondFaceValue] = Vector.empty
   ): IO[Fixture] = {
     implicit val clock: Clock[IO] = McpFakes.clockAt(now)
     implicit val logs: Logs[IO, IO] = Logs.const[IO, IO](plainLogging)
@@ -295,7 +299,8 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
         overrides,
         instruments,
         info,
-        taxFxFor
+        taxFxFor,
+        faceValues
       )
     } yield Fixture(watchlist, settings, service)
   }
@@ -821,6 +826,93 @@ class HeldInstrumentsServiceImplSpec extends Specification with CatsEffect {
             )
             keys must beEmpty
           }
+        }
+
+        "include face-value currencies only for the account's retained Tinkoff bonds" >> {
+          val bond = gazprom.copy(instrumentType = BondInstrumentType)
+          val figi = bond.instrument.id.value
+          val stockFigi = sber.instrument.id.value
+          val pendingBond =
+            brokerInstrument("F3", Ticker("PENDING"), instrumentType = BondInstrumentType)
+          val otherBroker = ibkrInstrument(figi, "OTHER", "LSE").copy(
+            instrumentType = BondInstrumentType,
+            currency = bond.currency
+          )
+          val origin = SourceSetting.Tinkoff(bond.classCode)
+          val info = InstrumentInfo(
+            bond.ticker,
+            origin,
+            None,
+            BondInstrumentType,
+            bond.currency,
+            "MOEX",
+            "Europe/Moscow",
+            Some(figi),
+            created
+          )
+          val acquiredOn = LocalDate.of(2000, 1, 1)
+          val soldOn = acquiredOn.plusDays(1)
+          val nominal = BigDecimal(1000)
+          val termEnd = created.toLocalDate
+          val terms = Vector(
+            bond.instrument.id -> Currency("USD"),
+            sber.instrument.id -> Currency("EUR"),
+            pendingBond.instrument.id -> Currency("GBP")
+          ).map { case (id, currency) =>
+            TinkoffBondFaceValue(id, currency, nominal, acquiredOn, termEnd)
+          }
+          val operations = List(
+            moved(tinkoff, figi, 4)
+              .copy(occurredAt = acquiredOn.atStartOfDay(ZoneOffset.UTC).toInstant),
+            moved(tinkoff, figi, -4)
+              .copy(occurredAt = soldOn.atStartOfDay(ZoneOffset.UTC).toInstant),
+            moved(tinkoff, stockFigi, 1),
+            moved(tinkoff, stockFigi, -1),
+            moved(tinkoff, pendingBond.instrument.id.value, 1).copy(state = OperationState.Pending),
+            movedAtIb(ibkr, figi, 1),
+            movedAtIb(ibkr, figi, -1)
+          )
+          val tinkoffSource = MarketDataFakes.marketDataSources(
+            tinkoff = Some(MarketDataFakes.boardViews),
+            default = origin
+          )
+          for {
+            f <- accountRateFixture(
+              operations,
+              _ => List(RateTickerConfig(Set(bond.currency))),
+              records = List(bond, sber, pendingBond, otherBroker),
+              metadata = Map(bond.ticker -> info),
+              router = tinkoffSource,
+              faceValues = terms
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must contain(exactly(rate(tinkoff, "USDRUB=X", "USD")))
+        }
+
+        "ignore Tinkoff bond terms when another source prices the ticker" >> {
+          val bond = gazprom.copy(instrumentType = BondInstrumentType)
+          val figi = bond.instrument.id.value
+          val tradeDate = earlier.atOffset(ZoneOffset.UTC).toLocalDate
+          val terms = Vector(
+            TinkoffBondFaceValue(
+              bond.instrument.id,
+              Currency("USD"),
+              BigDecimal(1000),
+              tradeDate,
+              tradeDate
+            )
+          )
+          for {
+            f <- accountRateFixture(
+              List(moved(tinkoff, figi, 1), moved(tinkoff, figi, -1)),
+              _ => List(RateTickerConfig(Set(bond.currency))),
+              records = List(bond),
+              faceValues = terms
+            )
+            _ <- f.service.addToWatchlists
+            items <- f.watchlist.items
+          } yield items must beEmpty
         }
 
         "discover the currency of a closed instrument resolved through the directory" >> {

@@ -148,7 +148,8 @@ final case class ValuationPoint(date: LocalDate, value: BigDecimal, invested: Bi
 final case class ValuationSeries(accountId: AccountId, currency: Currency, points: Vector[ValuationPoint],
                                  unpricedInstruments: Set[String], unmappedInstruments: Set[InstrumentKey])
 final case class ValuationConfig(baseCurrency: Currency = Currency("RUB"), fxTickers: Map[Currency, Ticker] = Map.empty,
-                                 priceLookback: Int = 10, recomputeDays: Option[Int] = None)
+                                 priceLookback: Int = 10, recomputeDays: Option[Int] = None,
+                                 tinkoffBondFaceValues: Vector[TinkoffBondFaceValue] = Vector.empty)
 
 trait PortfolioValuationService[F[_]] {
   def dailySeries(accountId: AccountId, from: LocalDate, to: LocalDate): F[ValuationSeries]
@@ -182,6 +183,8 @@ report that failure. This does not affect valuation. The loader reads each curre
 pivot, using the latest close on or before the acquisition date when positive; cross rates divide the two
 USD quotes. Supply its `fxTickers` map for currencies whose rate ticker differs from the default
 `<CCY>USD=X`. The snapshot joins a basis only when its quantity and currency match the holding.
+For a Tinkoff bond with an applicable face-value term, the basis is expressed in that term's
+currency on the snapshot date. Acquisition costs are converted at their acquisition dates.
 
 ### Rules
 
@@ -233,7 +236,17 @@ USD quotes. Supply its `fxTickers` map for currencies whose rate ticker differs 
    configured to use** (`MarketDataSources.settingFor(ticker).source`): bars another source stored
    for the same ticker are never mixed in or used as a fallback, so a ticker with no bars on its
    own source is unpriced rather than priced from the other one. A futures contract is the
-   exception: it is valued at zero (see ["Futures"](#futures)).
+   exception: it is valued at zero (see ["Futures"](#futures)). A Tinkoff bond close is a percentage
+   of its remaining face value. Supply dated `TinkoffBondFaceValue` terms for the held FIGI in
+   `ValuationConfig`. The intervals include both endpoints and must be disjoint for each FIGI.
+   Valuation multiplies the percentage by the remaining face value applicable on the valuation
+   date after verifying that the quote belongs to the held bond. It uses the quote's FIGI when
+   available in matching metadata, or the held ticker and board when the resolved board matches.
+   The result is a clean price per bond in the face-value currency. An unresolved quote identity
+   or a missing face value leaves the bond unpriced. Valuation treats bond prices from other
+   sources as monetary prices.
+   The clean value excludes accrued coupon, which must be considered separately when comparing
+   against a dirty price or a settlement amount.
 7. **Currency conversion**: a non-base-currency position or cash balance is converted with the
    latest close on or before the date of that currency's **rate ticker** - the ticker
    `config.fxTickers` names for the currency, otherwise the conventional `"<CCY><baseCurrency>=X"`
@@ -249,8 +262,10 @@ USD quotes. Supply its `fxTickers` map for currencies whose rate ticker differs 
    `analytics.FxRates`, shared with `tax.TaxServiceImpl` - see [`tax.md`](tax.md#fx-conversion).
    A rate ticker has bars only once it is on a watchlist, so the held instruments step puts the
    rate tickers of the account's currencies there, and the price-history sync reads their bars (see
-   [`market-data.md`](market-data.md#rate-tickers-on-the-watchlist)). A currency whose rate ticker
-   has no bars, because its source cannot serve it, stays unpriced as above.
+   [`market-data.md`](market-data.md#rate-tickers-on-the-watchlist)). Pass the face-value schedule
+   to account-rate watchlist setup as well, so it provisions FX tickers for the currencies in the
+   terms. A currency whose rate ticker has no bars, because its source cannot serve it, stays
+   unpriced as above.
 8. **Unpriced vs. unmapped**: an instrument that executed operations changed the position of, and
    that `InstrumentDirectory.byKey` does not know, goes in `unmappedInstruments` (checked once per
    `dailySeries` call, independent of any one date) and its position never contributes to `value`.
@@ -264,8 +279,9 @@ USD quotes. Supply its `fxTickers` map for currencies whose rate ticker differs 
    `MarketDataSources.settingFor(ticker).source`), which makes it the currency that source reports
    bars in. Metadata read from another source - what a ticker keeps until its next sync after its
    source is switched - is ignored, like metadata that is not stored: the broker's
-   `BrokerInstrument.currency` applies. `name` and `instrumentType` fall back to the broker's record
-   the same way; `exchange` has no broker counterpart and is `None` without usable metadata.
+   `BrokerInstrument.currency` applies. Tinkoff bond percentage quotes use the currency in the
+   applicable face-value term. `name` and `instrumentType` fall back to the broker's record the
+   same way; `exchange` has no broker counterpart and is `None` without usable metadata.
 10. **Currency codes** are `models.domain.Currency` values, whose only constructor normalises its
     argument: whitespace around the code is trimmed, and a code with no upper-case letter, which is
     how the Tinkoff API spells ISO 4217 codes (`rub`, `usd`), is upper-cased (`RUB`, `USD`). Any
@@ -529,15 +545,15 @@ Rules, sharing a `valueOnePosition` per-instrument helper that `valuePositions` 
    position's contribution to `total` is unknown".
 3. **Mapped**: `ticker` comes from the directory; `source` is the source the ticker is configured
    to use, whose bars priced the position (rule 6 of the valuation above);
-   `name`/`instrumentType`/`currency`/`exchange` come from the `InstrumentInfo` stored for it from
-   its configured source, with the broker's record filling in the first three when there is none
-   (rule 9 above). `price` is the last known close on or before `date`, in the position's own
-   `currency` - **unconverted**, unlike `value`.
+   `name`/`instrumentType`/`exchange` come from the configured source's `InstrumentInfo`, with the
+   broker's record supplying `name` and `instrumentType` when metadata is missing. `currency`
+   follows rule 9 above. `price` uses the last known close on or before `date` and is expressed
+   in the position's `currency`. For a Tinkoff bond percentage quote, it is the clean price per bond.
    `value` is `price * quantity`, converted to `PositionSnapshot.currency` (the same
    `ValuationConfig.baseCurrency` `dailySeries` uses) via the latest close of the currency's rate
-   ticker (rule 7 above) - `None` when there is no known close at all, or (for a non-base currency)
-   no FX rate on or before `date`; either way this position also counts toward `unpriced`. A
-   base-currency instrument's `price` and per-share contribution to `value` coincide; a foreign
+   ticker (rule 7 above). A missing price or required FX rate leaves `value` absent and counts
+   the position toward `unpriced`. A base-currency instrument's `price` and per-share contribution
+   to `value` coincide; a foreign
    one's don't - `value` is never simply `price * quantity` for those. A futures contract is the
    exception, with a `value` of zero whether or not a close or a rate is known, and so never
    unpriced, and with a `future` that says what it controls (see ["Futures"](#futures)).
@@ -557,8 +573,10 @@ Rules, sharing a `valueOnePosition` per-instrument helper that `valuePositions` 
    `PositionSnapshot.dayChange` is the sum, over every position that has both a `value` and a
    `dayReturn`, of `quantity * (last close - previous close)`, converted to the base currency at
    the rate `value` used, the latest on or before `date`, so a currency move is not counted as a
-   price move. A futures contract counts the same way with the money of a point in the factor, and
-   the variation margin is not in it (see ["Futures"](#futures)). It is `0` when no position
+   price move. For a Tinkoff bond, both closes use the face value applicable on the snapshot date,
+   so a change in principal is not counted as a market price move. A futures contract counts the
+   same way with the money of a point in the factor, and the variation margin is not in it
+   (see ["Futures"](#futures)). It is `0` when no position
    qualifies, and a position with a `dayReturn` but no `value` (no exchange rate) adds nothing.
 
 `analytics/portfolio/Allocation.scala` is a pure grouping of one snapshot's position weights:

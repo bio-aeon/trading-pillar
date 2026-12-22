@@ -1,6 +1,6 @@
 package st.btu.trading.pillar.analytics.portfolio
 
-import st.btu.trading.pillar.models.domain.Currency
+import st.btu.trading.pillar.models.domain.{BrokerInstrumentId, Currency}
 import st.btu.trading.pillar.models.market.Ticker
 
 /** Settings of the portfolio valuation.
@@ -18,10 +18,23 @@ import st.btu.trading.pillar.models.market.Ticker
   * @param recomputeDays
   *   the rolling recomputation span in days, when replayed dates must use their original price
   *   windows
+  * @param tinkoffBondFaceValues
+  *   verified remaining face values by FIGI and valuation date, used to convert Tinkoff's bond
+  *   percentage quotes into clean prices. A bond with a percentage quote and no applicable face
+  *   value is unpriced. Invalid or overlapping intervals are rejected.
   */
 final case class ValuationConfig(
   baseCurrency: Currency = Currency("RUB"),
   fxTickers: Map[Currency, Ticker] = Map.empty,
   priceLookback: Int = 10,
-  recomputeDays: Option[Int] = None
-)
+  recomputeDays: Option[Int] = None,
+  tinkoffBondFaceValues: Vector[TinkoffBondFaceValue] = Vector.empty
+) {
+  TinkoffBondFaceValue
+    .validateSchedule(tinkoffBondFaceValues)
+    .fold(error => throw new IllegalArgumentException(error), identity)
+
+  private[portfolio] val bondFaceValuesByFigi
+    : Map[BrokerInstrumentId, Vector[TinkoffBondFaceValue]] =
+    tinkoffBondFaceValues.groupBy(_.figi)
+}

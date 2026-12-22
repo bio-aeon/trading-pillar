@@ -8,6 +8,7 @@ import st.btu.trading.pillar.analytics.{ConfiguredBars, FxRates, OperationHistor
 import st.btu.trading.pillar.gateways.{InstrumentDirectory, MarketDataSources}
 import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.market.*
+import st.btu.trading.pillar.models.tcs.BondInstrumentType
 import st.btu.trading.pillar.storages.{
   AccountOperationStorage,
   InstrumentStorage,
@@ -31,7 +32,7 @@ import scala.collection.mutable
 //  - external flows = the `amount` of deposits (+) and withdrawals (-), on their own date;
 //    `invested` is their running sum, `cashFlow` is just that date's own sum. A variation margin
 //    is cash like a dividend, and no flow.
-//  - value(date) = cash + Sum(quantity * last known close on or before date), both converted to
+//  - value(date) = cash + Sum(quantity * monetary price on or before date), both converted to
 //    `config.baseCurrency` where needed. A future adds nothing to the sum: its gain or loss
 //    reaches cash as variation margin, so it is valued at zero and is never unpriced.
 //  - An instrument is mapped to its ticker by the InstrumentDirectory. The ticker's bars come only
@@ -164,9 +165,14 @@ final class PortfolioValuationServiceImpl[F[_]] private (
         value.load(
           accountId,
           ops.map(_._2).toList,
-          held.map { case (key, instrument) => key -> instrument.currency },
+          dates
+            .map(date =>
+              date -> held.map { case (key, instrument) =>
+                key -> instrument.priceCurrencyOn(date)
+              }
+            )
+            .toMap,
           through,
-          dates,
           held.collect { case (key, instrument) if instrument.isFuture => key }.toSet
         )
     }
@@ -223,11 +229,29 @@ final class PortfolioValuationServiceImpl[F[_]] private (
       case Some(broker) =>
         for {
           stored <- instruments.find(broker.ticker)
-          source <- MarketDataSources.sourceOf(sources, broker.ticker)
+          setting <- sources.settingFor(broker.ticker)
+          source = setting.source
           origin <- resolveOrigin(broker.ticker, source)
+          bondOrigin <- (origin, setting) match {
+            case (None, explicit @ SourceSetting.Tinkoff(Some(_))) =>
+              F.pure(Option[SourceSetting](explicit))
+            case (None, SourceSetting.Tinkoff(None))
+                if broker.instrument.broker == Broker.Tinkoff &&
+                  broker.instrumentType.equalsIgnoreCase(BondInstrumentType) &&
+                  sources.serves(Source.Tinkoff) =>
+              sources.forTicker(broker.ticker).map(adapter => Option(adapter.origin))
+            case _ => F.pure(origin)
+          }
         } yield Some(
-          HeldInstrument
-            .of(broker, source, origin, stored.filter(metadataMatches(source, origin, _)))
+          HeldInstrument.of(
+            broker,
+            source,
+            origin,
+            stored.filter(metadataMatches(source, origin, _)),
+            bondOrigin,
+            stored,
+            config.bondFaceValuesByFigi.getOrElse(broker.instrument.id, Vector.empty)
+          )
         )
     }
 
@@ -236,7 +260,7 @@ final class PortfolioValuationServiceImpl[F[_]] private (
     held: Map[InstrumentKey, HeldInstrument]
   ): Set[Currency] = {
     val cashCurrencies = ops.iterator.map(_._2.currency).toSet
-    val positionCurrencies = held.values.iterator.map(_.currency).toSet
+    val positionCurrencies = held.values.iterator.flatMap(_.priceCurrencies).toSet
     (cashCurrencies ++ positionCurrencies) - config.baseCurrency
   }
 
@@ -382,8 +406,8 @@ final class PortfolioValuationServiceImpl[F[_]] private (
       case (totals @ (sum, unpriced), (instrument, qty)) =>
         ctx.held.get(instrument).filterNot(_.isFuture) match {
           case Some(held) =>
-            val value =
-              shareValue(qty, closesFor(held, date, ctx), amount => convert(amount, held.currency))
+            val (currency, closes) = positionCloses(held, date, ctx)
+            val value = shareValue(qty, closes, amount => convert(amount, currency))
             value match {
               case Some(value) => (sum + value, unpriced)
               case None => (sum, unpriced + held.ticker.value)
@@ -452,9 +476,9 @@ final class PortfolioValuationServiceImpl[F[_]] private (
           None
         )
       case Some(held) =>
-        val closes = closesFor(held, date, ctx)
+        val (currency, closes) = positionCloses(held, date, ctx)
         def inBase(amount: BigDecimal): Option[BigDecimal] =
-          convert(amount, held.currency)
+          convert(amount, currency)
         val figures =
           if (held.isFuture) futureFigures(held.futureTerms, qty, closes, inBase)
           else shareFigures(qty, closes, inBase)
@@ -464,7 +488,7 @@ final class PortfolioValuationServiceImpl[F[_]] private (
             Some(held.ticker),
             Some(held.name),
             Some(held.instrumentType),
-            Some(held.currency),
+            Some(currency),
             held.exchange,
             Some(held.source),
             qty,
@@ -478,6 +502,23 @@ final class PortfolioValuationServiceImpl[F[_]] private (
           figures.dayChange
         )
     }
+
+  private def positionCloses(
+    held: HeldInstrument,
+    date: LocalDate,
+    ctx: PricingContext
+  ): (Currency, Option[LatestCloses]) = {
+    val closes = closesFor(held, date, ctx)
+    val monetaryCloses = if (held.usesBondPoints) {
+      val face = held.bondFaceValueOn(date)
+      for {
+        nominal <- face
+        if held.bondIdentityVerified
+        quoted <- closes.filter(_.last.signum > 0)
+      } yield quoted.scaledBy(BigDecimal(nominal.faceValue.bigDecimal.movePointLeft(PercentScale)))
+    } else closes
+    (held.priceCurrencyOn(date), monetaryCloses)
+  }
 
   private def closesFor(
     held: HeldInstrument,
@@ -579,6 +620,7 @@ final class PortfolioValuationServiceImpl[F[_]] private (
 object PortfolioValuationServiceImpl {
 
   private val Zero = BigDecimal(0)
+  private val PercentScale = 2
   private type OperationLoad[F[_]] =
     (AccountId, LocalDate, LocalDate) => F[Vector[AccountOperation]]
   private type Conversion = (BigDecimal, Currency) => Option[BigDecimal]
@@ -659,11 +701,21 @@ object PortfolioValuationServiceImpl {
     broker: BrokerInstrument,
     val source: Source,
     val origin: Option[SourceSetting],
-    info: Option[InstrumentInfo]
+    info: Option[InstrumentInfo],
+    val bondIdentityVerified: Boolean,
+    bondFaceValues: Vector[TinkoffBondFaceValue]
   ) {
     def ticker: Ticker = broker.ticker
     def currency: Currency =
       if (broker.isFuture) broker.currency else info.fold(broker.currency)(_.currency)
+    val usesBondPoints: Boolean =
+      source == Source.Tinkoff && broker.instrumentType.equalsIgnoreCase(BondInstrumentType)
+    def priceCurrencies: Iterator[Currency] =
+      Iterator.single(currency) ++ bondFaceValues.iterator.map(_.currency)
+    def bondFaceValueOn(date: LocalDate): Option[TinkoffBondFaceValue] =
+      bondFaceValues.find(_.covers(date))
+    def priceCurrencyOn(date: LocalDate): Currency =
+      bondFaceValueOn(date).fold(currency)(_.currency)
     def name: String = info.flatMap(_.name).getOrElse(broker.name)
     def instrumentType: String = info.fold(broker.instrumentType)(_.instrumentType)
     def exchange: Option[String] = info.map(_.exchange)
@@ -680,9 +732,28 @@ object PortfolioValuationServiceImpl {
       broker: BrokerInstrument,
       source: Source,
       origin: Option[SourceSetting],
-      stored: Option[InstrumentInfo]
-    ): HeldInstrument =
-      new HeldInstrument(broker, source, origin, stored)
+      stored: Option[InstrumentInfo],
+      bondOrigin: Option[SourceSetting],
+      rawInfo: Option[InstrumentInfo],
+      bondFaceValues: Vector[TinkoffBondFaceValue]
+    ): HeldInstrument = {
+      val terms =
+        if (
+          broker.instrument.broker == Broker.Tinkoff && source == Source.Tinkoff &&
+          broker.instrumentType.equalsIgnoreCase(BondInstrumentType)
+        ) bondFaceValues
+        else Vector.empty
+      val bondIdentityVerified = bondOrigin match {
+        case Some(setting @ SourceSetting.Tinkoff(Some(board))) =>
+          rawInfo.filter(_.origin == setting) match {
+            case Some(info) if info.ticker != broker.ticker => false
+            case Some(info) if info.figi.isDefined => info.figi.contains(broker.instrument.id.value)
+            case _ => broker.classCode.contains(board)
+          }
+        case _ => false
+      }
+      new HeldInstrument(broker, source, origin, stored, bondIdentityVerified, terms)
+    }
   }
 
   private final case class PricingContext(
@@ -715,6 +786,14 @@ object PortfolioValuationServiceImpl {
   ) {
     def dayReturn: Option[BigDecimal] = previous.map(divide(last, _) - 1)
     def priceChange: Option[BigDecimal] = previous.map(last - _)
+
+    // Both closes use the face value on the valuation date so principal repayments do not enter
+    // the daily price move as well as cash.
+    def scaledBy(factor: BigDecimal): LatestCloses =
+      copy(
+        last = BigDecimal(last.bigDecimal.multiply(factor.bigDecimal)),
+        previous = previous.map(value => BigDecimal(value.bigDecimal.multiply(factor.bigDecimal)))
+      )
   }
 
   // `bars` must be chronological, as ConfiguredBars returns them.

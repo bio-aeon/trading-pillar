@@ -8,12 +8,13 @@ import cats.syntax.functor.*
 import cats.syntax.traverse.*
 import cats.{Functor, MonadThrow}
 import st.btu.trading.pillar.analytics.FxRates
-import st.btu.trading.pillar.analytics.portfolio.Holdings
+import st.btu.trading.pillar.analytics.portfolio.{Holdings, TinkoffBondFaceValue}
 import st.btu.trading.pillar.data.UtcClock
 import st.btu.trading.pillar.gateways.{InstrumentDirectory, MarketDataSources}
 import st.btu.trading.pillar.models.Account
 import st.btu.trading.pillar.models.domain.*
 import st.btu.trading.pillar.models.market.*
+import st.btu.trading.pillar.models.tcs.BondInstrumentType
 import st.btu.trading.pillar.services.HeldInstrumentPricing.Outcome
 import st.btu.trading.pillar.services.commands.SourceSettings
 import st.btu.trading.pillar.storages.*
@@ -35,10 +36,13 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
   disposalInputs: Option[HeldInstrumentsServiceImpl.DisposalInputs[F]],
   transferLotOverrides: Option[TransferLotOverrideStorage[F]],
   accountRates: Option[HeldInstrumentsServiceImpl.AccountRateInputs[F]],
-  taxFxFor: AccountId => Option[TaxFxPlan]
+  taxFxFor: AccountId => Option[TaxFxPlan],
+  tinkoffBondFaceValues: Vector[TinkoffBondFaceValue]
 )(implicit F: MonadThrow[F], clock: Clock[F])
     extends HeldInstrumentsService[F] {
   import HeldInstrumentsServiceImpl.*
+
+  private val bondCurrencies = tinkoffBondFaceValues.groupMap(_.figi)(_.currency)
 
   def addToWatchlists: F[Unit] =
     for {
@@ -129,8 +133,20 @@ final class HeldInstrumentsServiceImpl[F[_]: Logging] private (
               .map(source => Option.when(metadata.origin.source == source)(metadata.currency))
         }
       }
+      candidates = instruments.filter(instrument =>
+        instrument.instrument.broker == Broker.Tinkoff &&
+          instrument.instrumentType.equalsIgnoreCase(BondInstrumentType) &&
+          bondCurrencies.contains(instrument.instrument.id)
+      )
+      faceCurrencies <- candidates
+        .traverse { instrument =>
+          MarketDataSources.sourceOf(sources, instrument.ticker).map { source =>
+            if (source == Source.Tinkoff) bondCurrencies(instrument.instrument.id) else Vector.empty
+          }
+        }
+        .map(_.flatten.toSet)
     } yield executed.map(_.currency).toSet ++ instruments.map(_.currency) ++
-      metadataCurrencies.flatten
+      metadataCurrencies.flatten ++ faceCurrencies
 
   private def disposalCurrenciesOf(
     accountId: AccountId,
@@ -484,6 +500,42 @@ object HeldInstrumentsServiceImpl {
     instrumentMetadata: InstrumentStorage[F],
     taxFxFor: AccountId => Option[TaxFxPlan]
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
+    createForAccountRates(
+      accounts,
+      operations,
+      transferCosts,
+      watchlist,
+      tickerSources,
+      directory,
+      sources,
+      ratesFor,
+      transferDisposals,
+      transferLotOverrides,
+      brokerInstruments,
+      instrumentMetadata,
+      taxFxFor,
+      Vector.empty
+    )
+
+  /** Also discovers the physical rate series required by each account's tax conversion plan and the
+    * currencies of configured Tinkoff bond face values for its retained instruments.
+    */
+  def createForAccountRates[I[_]: Functor, F[_]: MonadThrow: Clock](
+    accounts: AccountStorage[F],
+    operations: AccountOperationStorage.RetainedHistory[F],
+    transferCosts: TransferCostStorage[F],
+    watchlist: WatchlistStorage[F],
+    tickerSources: TickerSourceStorage[F],
+    directory: InstrumentDirectory[F],
+    sources: MarketDataSources[F],
+    ratesFor: AccountId => List[RateTickerConfig],
+    transferDisposals: TransferDisposalStorage[F],
+    transferLotOverrides: TransferLotOverrideStorage[F],
+    brokerInstruments: BrokerInstrumentStorage[F],
+    instrumentMetadata: InstrumentStorage[F],
+    taxFxFor: AccountId => Option[TaxFxPlan],
+    tinkoffBondFaceValues: Vector[TinkoffBondFaceValue]
+  )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     make(
       accounts,
       operations,
@@ -496,7 +548,8 @@ object HeldInstrumentsServiceImpl {
       Some(DisposalInputs(operations, transferDisposals)),
       Some(transferLotOverrides),
       Some(AccountRateInputs(operations, brokerInstruments, instrumentMetadata)),
-      taxFxFor
+      taxFxFor,
+      tinkoffBondFaceValues
     )
 
   private def make[I[_]: Functor, F[_]: MonadThrow: Clock](
@@ -511,7 +564,8 @@ object HeldInstrumentsServiceImpl {
     disposalInputs: Option[DisposalInputs[F]],
     transferLotOverrides: Option[TransferLotOverrideStorage[F]],
     accountRates: Option[AccountRateInputs[F]],
-    taxFxFor: AccountId => Option[TaxFxPlan] = _ => None
+    taxFxFor: AccountId => Option[TaxFxPlan] = _ => None,
+    tinkoffBondFaceValues: Vector[TinkoffBondFaceValue] = Vector.empty
   )(implicit logs: Logs[I, F]): I[HeldInstrumentsService[F]] =
     logs
       .forService[HeldInstrumentsService[F]]
@@ -528,7 +582,8 @@ object HeldInstrumentsServiceImpl {
           disposalInputs,
           transferLotOverrides,
           accountRates,
-          taxFxFor
+          taxFxFor,
+          tinkoffBondFaceValues
         )
       )
 }

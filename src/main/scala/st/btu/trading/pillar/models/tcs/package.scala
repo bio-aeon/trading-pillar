@@ -12,6 +12,8 @@ package object tcs {
     */
   private[pillar] val FuturesInstrumentType: String = "futures"
 
+  private[pillar] val BondInstrumentType: String = "bond"
+
   /** Tinkoff's instrument type of an option, in an instrument record. */
   private[pillar] val OptionInstrumentType: String = "option"
 

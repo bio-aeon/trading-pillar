@@ -19,6 +19,7 @@ import java.time.{Instant, LocalDate, ZoneOffset, ZonedDateTime}
 
 class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
 
+  private val BondInstrumentType = "bond"
   private val accountId = AccountId(1)
   private val rub = Currency("RUB")
   private val usd = Currency("USD")
@@ -226,6 +227,72 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
 
   "PortfolioValuationServiceImpl" >> {
     "snapshot cost basis" >> {
+      "uses acquisition-date FX in each snapshot's bond face currency" >> {
+        val first = LocalDate.of(2026, 3, 1)
+        val second = first.plusDays(1)
+        val ticker = Ticker("BOND")
+        val rubUsd = Ticker("RUBUSD=X")
+        val figi = BrokerInstrumentId("BOND1")
+        val key = instrumentKey(figi.value)
+        val origin = SourceSetting.Tinkoff(Some(defaultBoard))
+        val terms = Vector(
+          TinkoffBondFaceValue(figi, usd, BigDecimal(1000), first, first),
+          TinkoffBondFaceValue(figi, rub, BigDecimal(1000), second, second)
+        )
+        val metadata = info(ticker, origin = origin)
+          .copy(instrumentType = BondInstrumentType, figi = Some(figi.value))
+        for {
+          operations <- AnalyticsFakes.accountOperationStorage(
+            List(buy(first, figi.value, quantity = 2, cost = 100, currency = "USD"))
+          )
+          directory <- MarketDataFakes.instrumentDirectory(
+            List(brokerInstrument(figi.value, ticker, instrumentType = BondInstrumentType))
+          )
+          instruments <- MarketDataFakes.instrumentStorage(Map(ticker -> metadata))
+          prices <- MarketDataFakes.priceHistoryStorage(
+            List(
+              bar(usdRub, first, 80),
+              bar(usdRub, second, 100),
+              bar(rubUsd, first, BigDecimal("0.0125")),
+              bar(rubUsd, second, BigDecimal("0.01"))
+            )
+          )
+          _ <- prices.upsertBarsAtOrigin(
+            origin,
+            List(bar(ticker, first, 60, Source.Tinkoff), bar(ticker, second, 60, Source.Tinkoff))
+          )
+          sources <- MarketDataFakes.marketDataSources(
+            yahoo = Some(MarketDataFakes.symbolViews),
+            settings = List(TickerSource(ticker, origin))
+          )
+          allocations <- TaxFakes.corporateActionAllocationStorage()
+          costs <- TaxFakes.transferCostStorage()
+          overrides <- TaxFakes.transferLotOverrideStorage()
+          disposals <- TaxFakes.transferDisposalStorage()
+          loader = MovingWeightedAverageCostBasisLoader
+            .create[IO](allocations, costs, overrides, disposals, sources, prices, Map.empty)
+          service = PortfolioValuationServiceImpl.createReporting[IO](
+            operations,
+            directory,
+            instruments,
+            sources,
+            prices,
+            ValuationConfig(tinkoffBondFaceValues = terms),
+            loader
+          )
+          snapshot <- service.positionsWithCostBasis(accountId, first)
+          report <- service.reportWithCostBasis(accountId, first, second, Set(first, second))
+        } yield {
+          snapshot.snapshot.positions.head.currency must beSome(usd)
+          snapshot.snapshot.positions.head.price must beSome(BigDecimal(600))
+          snapshot.movingWeightedAverageCostBasis.get(key) must beSome(BigDecimal(50))
+          report.movingWeightedAverageCostBasis(first).get(key) must beSome(BigDecimal(50))
+          report.report.snapshots
+            .find(_.date == second)
+            .flatMap(_.positions.head.currency) must beSome(rub)
+          report.movingWeightedAverageCostBasis(second).get(key) must beSome(BigDecimal(4000))
+        }
+      }
       "uses the preceding historical cross rate in the instrument currency without a market price" >> {
         val acquisition = LocalDate.of(2026, 1, 5)
         val ticker = Ticker("AAA")
@@ -327,6 +394,125 @@ class PortfolioValuationServiceImplSpec extends Specification with CatsEffect {
         }
       }
     }
+    "Tinkoff bond percentage quotes" >> {
+      "leave a mismatched FIGI unpriced while valuing matching metadata" >> {
+        val day = LocalDate.of(2026, 3, 1)
+        val ticker = Ticker("BOND")
+        val figi = BrokerInstrumentId("BOND1")
+        val otherFigi = BrokerInstrumentId("OTHER")
+        val origin = SourceSetting.Tinkoff(Some(defaultBoard))
+        val terms = Vector(TinkoffBondFaceValue(figi, rub, BigDecimal(1000), day, day))
+        def snapshot(metadataFigi: BrokerInstrumentId): IO[PositionSnapshot] =
+          for {
+            service <- buildService(
+              List(buy(day, figi.value, quantity = 2, cost = 0)),
+              List(brokerInstrument(figi.value, ticker, instrumentType = BondInstrumentType)),
+              instruments = Map(
+                ticker -> info(ticker, "RUB", origin)
+                  .copy(instrumentType = BondInstrumentType, figi = Some(metadataFigi.value))
+              ),
+              bars = List(bar(ticker, day, 60, Source.Tinkoff)),
+              settings = List(TickerSource(ticker, origin)),
+              config = ValuationConfig(tinkoffBondFaceValues = terms)
+            )
+            result <- service.positionsAsOf(accountId, day)
+          } yield result
+        for {
+          mismatched <- snapshot(otherFigi)
+          matching <- snapshot(figi)
+        } yield {
+          mismatched.positions.head.price must beNone
+          mismatched.positions.head.value must beNone
+          mismatched.unpriced must_== 1
+          matching.positions.head.value must beSome(BigDecimal(1200))
+          matching.unpriced must_== 0
+        }
+      }
+      "use the face value of each valuation day and its currency in the series and snapshot" >> {
+        val first = LocalDate.of(2026, 3, 1)
+        val second = first.plusDays(1)
+        val bond = Ticker("BOND")
+        val figi = BrokerInstrumentId("BOND1")
+        val terms = Vector(
+          TinkoffBondFaceValue(figi, usd, BigDecimal(1000), first, first),
+          TinkoffBondFaceValue(figi, usd, BigDecimal(500), second, second)
+        )
+        for {
+          service <- buildService(
+            List(buy(first, figi.value, quantity = 2, cost = 0)),
+            List(brokerInstrument(figi.value, bond, instrumentType = BondInstrumentType)),
+            bars = List(
+              bar(bond, first, 60, Source.Tinkoff),
+              bar(bond, second, 66, Source.Tinkoff),
+              bar(usdRub, first, 90),
+              bar(usdRub, second, 90)
+            ),
+            settings = List(TickerSource(bond, SourceSetting.Tinkoff(None))),
+            config = ValuationConfig(tinkoffBondFaceValues = terms)
+          )
+          series <- service.dailySeries(accountId, first, second)
+          snapshot <- service.positionsAsOf(accountId, second)
+        } yield {
+          series.points.map(_.value) must_== Vector(BigDecimal(108000), BigDecimal(59400))
+          series.unpricedInstruments must beEmpty
+          val position = snapshot.positions.head
+          position.currency must beSome(usd)
+          position.price must beSome(BigDecimal(330))
+          position.value must beSome(BigDecimal(59400))
+          position.dayReturn must beSome(BigDecimal("0.1"))
+          snapshot.dayChange must_== BigDecimal(5400)
+        }
+      }
+
+      "leave the bond unpriced outside its face-value dates while other quotes remain monetary" >> {
+        val first = LocalDate.of(2026, 3, 1)
+        val second = first.plusDays(1)
+        val bond = Ticker("BOND")
+        val stock = Ticker("STOCK")
+        val monetaryBond = Ticker("MONEYBOND")
+        val figi = BrokerInstrumentId("BOND1")
+        val stockId = "STOCK1"
+        val monetaryBondId = "BOND2"
+        val terms = Vector(TinkoffBondFaceValue(figi, rub, BigDecimal(1000), first, first))
+        for {
+          service <- buildService(
+            List(
+              buy(first, figi.value, quantity = 2, cost = 0),
+              buy(first, stockId, quantity = 3, cost = 0),
+              buy(first, monetaryBondId, quantity = 4, cost = 0)
+            ),
+            List(
+              brokerInstrument(figi.value, bond, instrumentType = BondInstrumentType),
+              brokerInstrument(stockId, stock),
+              brokerInstrument(monetaryBondId, monetaryBond, instrumentType = BondInstrumentType)
+            ),
+            bars = List(
+              bar(bond, first, 60, Source.Tinkoff),
+              bar(stock, first, 10, Source.Tinkoff),
+              bar(monetaryBond, first, 20)
+            ),
+            settings = List(
+              TickerSource(bond, SourceSetting.Tinkoff(None)),
+              TickerSource(stock, SourceSetting.Tinkoff(None))
+            ),
+            config = ValuationConfig(tinkoffBondFaceValues = terms)
+          )
+          series <- service.dailySeries(accountId, first, second)
+          snapshot <- service.positionsAsOf(accountId, second)
+        } yield {
+          series.points.map(_.value) must_== Vector(BigDecimal(1310), BigDecimal(110))
+          series.unpricedInstruments must_== Set("BOND")
+          val positions =
+            snapshot.positions.map(position => position.instrument.id.value -> position).toMap
+          positions(figi.value).price must beNone
+          positions(figi.value).value must beNone
+          positions(stockId).value must beSome(BigDecimal(30))
+          positions(monetaryBondId).value must beSome(BigDecimal(80))
+          snapshot.unpriced must_== 1
+        }
+      }
+    }
+
     "dailySeries" >> {
 
       "keeps a replayed day's value equal to its rolling-window value" >> {

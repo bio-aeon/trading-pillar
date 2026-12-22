@@ -29,14 +29,13 @@ final class MovingWeightedAverageCostBasisLoader[F[_]] private (
   private[portfolio] def load(
     accountId: AccountId,
     operations: List[AccountOperation],
-    currenciesOf: Map[InstrumentKey, Currency],
+    currenciesByDate: Map[LocalDate, Map[InstrumentKey, Currency]],
     through: LocalDate,
-    dates: Set[LocalDate],
     futures: Set[InstrumentKey]
   ): F[Map[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]] =
-    if (dates.isEmpty || operations.isEmpty) F.pure(Map.empty)
+    if (currenciesByDate.isEmpty || operations.isEmpty) F.pure(Map.empty)
     else
-      F.handleErrorWith(loadInputs(accountId, operations, currenciesOf, through, dates, futures)) {
+      F.handleErrorWith(loadInputs(accountId, operations, currenciesByDate, through, futures)) {
         error =>
           val diagnostic = onUnavailable.fold(F.unit)(callback =>
             F.handleErrorWith(callback(accountId, error))(_ => F.unit)
@@ -47,9 +46,8 @@ final class MovingWeightedAverageCostBasisLoader[F[_]] private (
   private def loadInputs(
     accountId: AccountId,
     operations: List[AccountOperation],
-    currenciesOf: Map[InstrumentKey, Currency],
+    currenciesByDate: Map[LocalDate, Map[InstrumentKey, Currency]],
     through: LocalDate,
-    dates: Set[LocalDate],
     futures: Set[InstrumentKey]
   ): F[Map[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]] =
     for {
@@ -64,7 +62,8 @@ final class MovingWeightedAverageCostBasisLoader[F[_]] private (
       currencies = (operations.map(_.currency) ++ costs.map(_.currency) ++
         overrides.flatMap(_.lots.toList.map(_.currency)) ++ disposals.map(
           _.currency
-        ) ++ currenciesOf.values).toSet - MovingWeightedAverageCostBasisLoader.FxPivotCurrency
+        ) ++ currenciesByDate.valuesIterator.flatMap(_.values)).toSet -
+        MovingWeightedAverageCostBasisLoader.FxPivotCurrency
       bars <- currencies.toVector
         .traverse { ccy =>
           val ticker =
@@ -85,21 +84,26 @@ final class MovingWeightedAverageCostBasisLoader[F[_]] private (
             from <- quote(source, date)
             to <- quote(target, date)
           } yield divide(from, to)
-      result <- F.fromEither(
-        MovingWeightedAverageCostBasis.replay(
-          operations,
-          currenciesOf.get,
-          rate,
-          through,
-          dates,
-          allocation,
-          costs,
-          overrides,
-          disposals,
-          futures
-        )
-      )
-    } yield result.positions
+      groups = currenciesByDate.toVector.groupMap(_._2)(_._1).toVector.sortBy(_._2.min.toEpochDay)
+      results <- groups.traverse { case (currenciesOf, dates) =>
+        F.fromEither(
+          MovingWeightedAverageCostBasis.replay(
+            operations,
+            currenciesOf.get,
+            rate,
+            through,
+            dates.toSet,
+            allocation,
+            costs,
+            overrides,
+            disposals,
+            futures
+          )
+        ).map(_.positions)
+      }
+    } yield results.foldLeft(
+      Map.empty[LocalDate, Map[InstrumentKey, MovingWeightedAverageCostBasis.Position]]
+    )(_ ++ _)
 }
 
 object MovingWeightedAverageCostBasisLoader {
