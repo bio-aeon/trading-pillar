@@ -20,7 +20,8 @@ private[futures] object FuturesStatistics {
     to: LocalDate,
     curve: Vector[FuturesEquityPoint],
     events: Vector[FuturesEvent],
-    initialQuantity: Long
+    initialQuantity: Long,
+    estimatedMarks: Int
   ): FuturesMetrics = {
     val equities = baseline +: curve.map(_.equityRub)
     val finalEquity = equities.last
@@ -69,7 +70,8 @@ private[futures] object FuturesStatistics {
       skips.count(_.reason == FuturesSkipReason.RollMarginShortfall),
       Option.when(tripPnls.nonEmpty)(
         divide(BigDecimal(tripPnls.count(_ > 0)), BigDecimal(tripPnls.size))
-      )
+      ),
+      estimatedMarks
     )
   }
 

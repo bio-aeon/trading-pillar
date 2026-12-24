@@ -21,12 +21,14 @@ object FuturesBacktestEngine {
   ): Either[FuturesFailure, FuturesResult] = {
     val profile = plan.profile
     val initial = Account(kopecks(profile.initialRub), seed, Vector.empty, None, false)
-    val available = plan.warmup.size + 1
+    val available = plan.historicalWarmup.size + plan.warmup.size + 1
     if (available < strategy.warmupBars)
       Left(FuturesFailure.History(strategy.warmupBars, available))
+    else if (plan.historicalWarmup.nonEmpty && !strategy.supportsPriceOnlyWarmup)
+      Left(FuturesFailure.Invalid("Strategy requires broker identities for its warmup bars"))
     else if (
-      !strategy.supportsSignedPrices && (plan.warmup.iterator ++ plan.days.iterator
-        .map(_.signal)).exists(_.low <= 0)
+      !strategy.supportsSignedPrices && (plan.historicalWarmup.exists(_.low <= 0) ||
+        (plan.warmup.iterator ++ plan.days.iterator.map(_.signal)).exists(_.low <= 0))
     )
       Left(FuturesFailure.Invalid("Strategy requires positive adjusted signal prices"))
     else {
@@ -53,11 +55,13 @@ object FuturesBacktestEngine {
               plan.range.to,
               result.curve,
               result.events,
-              seed.map(_.quantity).getOrElse(0L)
+              seed.map(_.quantity).getOrElse(0L),
+              result.estimatedSettlements.size
             ),
             result.curve,
             result.events,
-            result.account.unpaid
+            result.account.unpaid,
+            result.estimatedSettlements
           )
         }
     }
@@ -74,10 +78,14 @@ object FuturesBacktestEngine {
     def available(reserved: BigInt): BigInt =
       cash - reserved + unpaid.iterator.map(flow => kopecks(flow.amountRub).min(0)).sum
 
-    def post(date: LocalDate): (Account, Vector[FuturesEventDetail]) = {
+    def transfer(flows: Vector[FuturesCashFlow]): (Account, Vector[CashPosted]) = {
+      val paid = copy(cash = cash + flows.map(flow => kopecks(flow.amountRub)).sum)
+      (paid, flows.map(CashPosted.apply))
+    }
+
+    def post(date: LocalDate): (Account, Vector[CashPosted]) = {
       val (due, later) = unpaid.partition(flow => !flow.dueOn.isAfter(date))
-      val paid = copy(cash = cash + due.map(flow => kopecks(flow.amountRub)).sum, unpaid = later)
-      (paid, due.map(CashPosted.apply))
+      copy(unpaid = later).transfer(due)
     }
   }
 
@@ -86,7 +94,8 @@ object FuturesBacktestEngine {
     history: Vector[FuturesSignalBar],
     curve: Vector[FuturesEquityPoint],
     events: Vector[FuturesEvent],
-    pending: Option[FuturesIntent] = None
+    pending: Option[FuturesIntent] = None,
+    estimatedSettlements: Vector[FuturesEstimatedSettlement] = Vector.empty
   )
 
   private final case class Opening(
@@ -98,6 +107,43 @@ object FuturesBacktestEngine {
       copy(fills = fills :+ fill, events = events :+ Fill(fill))
     def addSkip(skip: FuturesEventDetail): Opening = copy(events = events :+ skip)
   }
+
+  private final case class DayMark(
+    quantity: Long,
+    reference: BigDecimal,
+    exitPrice: Option[BigDecimal]
+  ) {
+    def at(settlement: BigDecimal, pointValue: BigDecimal): FuturesMark = {
+      val end = exitPrice.getOrElse(settlement)
+      FuturesMark(
+        quantity,
+        reference,
+        end,
+        rub(mark(reference, pointValue)),
+        rub(mark(end, pointValue))
+      )
+    }
+  }
+
+  private final case class DayClearing(
+    interim: Vector[Clearing],
+    main: Vector[Clearing],
+    estimatedSettlements: Vector[FuturesEstimatedSettlement]
+  )
+
+  private final case class LegClearing(
+    interim: Option[Clearing],
+    main: Clearing,
+    estimatedSettlement: Option[FuturesEstimatedSettlement]
+  )
+
+  private final case class ClearedDay(
+    account: Account,
+    reserved: BigInt,
+    available: BigInt,
+    events: Vector[FuturesEventDetail],
+    estimatedSettlements: Vector[FuturesEstimatedSettlement]
+  )
 
   private enum BuySize {
     case Exact(quantity: Long)
@@ -135,52 +181,73 @@ object FuturesBacktestEngine {
         gapCall = Option.when[MarginCall](
           opened.quantity > 0 && openingFunds < 0 && openingCall.isEmpty
         )(MarginCall(FuturesCallTrigger.OpeningGap, rub(-openingFunds)))
-        (afterPayment, postings) = before.post(date)
-        clearing = clear(before.holding, day, opened)
-        cleared = clearing.map(_.value)
-        fees = feeFlows(day, opened)
-        held = Option.when(opened.quantity > 0)(
-          FuturesHolding(
-            active,
-            opened.quantity,
-            before.holding.map(_.entryDate).getOrElse(date),
-            day.active.clearing.settlement,
-            pointValue(day.active)
-          )
-        )
-        settled = afterPayment.copy(holding = held, unpaid = afterPayment.unpaid ++ fees ++ cleared)
-        reserved = kopecks(day.active.reserveRub) * opened.quantity
-        available = settled.available(reserved)
-        clearingCall = Option.when[MarginCall](
-          opened.quantity > 0 && available < 0 && gapCall.isEmpty
-        )(MarginCall(FuturesCallTrigger.Clearing, rub(-available)))
-        insolvent = before.insolvent || (held.isEmpty && settled.equity <= 0)
-        end = settled.copy(
-          call = gapCall.orElse(clearingCall).map(_.trigger),
-          insolvent = insolvent
-        )
+        cleared = settleDay(before, day, opened, gapCall)
+        end = cleared.account
         history = sim.history :+ day.signal
-        decision <- decide(end, day, plan.logicalId, history, available, strategy, hasNextOpen)
+        decision <- decide(end, day, plan, history, cleared.available, strategy, hasNextOpen)
         (pending, decisionEvents) = decision
         point = FuturesEquityPoint(
           date,
           rub(end.equity),
           rub(end.cash),
-          rub(available),
-          rub(reserved),
+          rub(cleared.available),
+          rub(cleared.reserved),
           unpaidRub(end, FuturesCashKind.VariationMargin),
           -unpaidRub(end, FuturesCashKind.Fee),
-          held
+          end.holding
         )
-        events = reserveCall.toVector ++ roll ++ opened.events ++ gapCall ++ postings ++ clearing ++
-          clearingCall ++ decisionEvents
+        events = reserveCall.toVector ++ roll ++ opened.events ++ gapCall ++ cleared.events ++
+          decisionEvents
       } yield Simulation(
         end,
         history,
         sim.curve :+ point,
         sim.events ++ events.map(FuturesEvent(date, _)),
-        pending
+        pending,
+        sim.estimatedSettlements ++ cleared.estimatedSettlements
       )
+  }
+
+  private def settleDay(
+    before: Account,
+    day: FuturesTradingDay,
+    opened: Opening,
+    gapCall: Option[MarginCall]
+  ): ClearedDay = {
+    val date = day.session.date
+    val clearing = clear(before.holding, day, opened)
+    val fees = feeFlows(day, opened)
+    val reserved = kopecks(day.active.reserveRub) * opened.quantity
+    val (afterInterim, interimPostings) = before.transfer(clearing.interim.map(_.value))
+    val interimAvailable =
+      afterInterim.available(reserved) + fees.map(fee => kopecks(fee.amountRub)).sum
+    val interimCall = Option.when[MarginCall](
+      clearing.interim.nonEmpty && opened.quantity > 0 && interimAvailable < 0 && gapCall.isEmpty
+    )(MarginCall(FuturesCallTrigger.InterimClearing, rub(-interimAvailable)))
+    val held = Option.when(opened.quantity > 0)(
+      FuturesHolding(
+        day.active.raw.contract,
+        opened.quantity,
+        before.holding.map(_.entryDate).getOrElse(date),
+        day.active.clearing.settlement,
+        pointValue(day.active)
+      )
+    )
+    val (afterPayment, postings) = afterInterim.post(date)
+    val (settled, mainPostings) = afterPayment
+      .copy(holding = held, unpaid = afterPayment.unpaid ++ fees ++ clearing.main.map(_.value))
+      .post(date)
+    val available = settled.available(reserved)
+    val clearingCall = Option.when[MarginCall](
+      opened.quantity > 0 && available < 0 && gapCall.isEmpty && interimCall.isEmpty
+    )(MarginCall(FuturesCallTrigger.Clearing, rub(-available)))
+    val end = settled.copy(
+      call = gapCall.orElse(interimCall).orElse(clearingCall).map(_.trigger),
+      insolvent = before.insolvent || (held.isEmpty && settled.equity <= 0)
+    )
+    val events = clearing.interim ++ interimPostings ++ interimCall ++ postings ++
+      clearing.main ++ mainPostings ++ clearingCall
+    ClearedDay(end, reserved, available, events, clearing.estimatedSettlements)
   }
 
   private def open(
@@ -413,43 +480,72 @@ object FuturesBacktestEngine {
     prior: Option[FuturesHolding],
     day: FuturesTradingDay,
     opening: Opening
-  ): Vector[Clearing] = {
+  ): DayClearing = {
     val old = day.outgoing.getOrElse(day.active)
     val closed = opening.fills.filter(_.side == FuturesSide.Sell)
     val bought = opening.fills.filter(_.side == FuturesSide.Buy)
     val marks = prior.toVector.flatMap { h =>
       val remaining = h.quantity - closed.map(_.quantity).sum
-      closed.map(fill => old -> makeMark(old, fill.quantity, h.settlement, fill.price)) ++
-        Option.when(remaining > 0)(
-          old -> makeMark(old, remaining, h.settlement, old.clearing.settlement)
-        )
-    } ++ bought.map(fill =>
-      day.active -> makeMark(day.active, fill.quantity, fill.price, day.active.clearing.settlement)
-    )
+      closed.map(fill => old -> DayMark(fill.quantity, h.settlement, Some(fill.price))) ++
+        Option.when(remaining > 0)(old -> DayMark(remaining, h.settlement, None))
+    } ++ bought.map(fill => day.active -> DayMark(fill.quantity, fill.price, None))
     val order = Vector(old, day.active).distinct
     val grouped = marks.groupMap(_._1)(_._2)
-    order.flatMap { leg =>
+    val phases = order.flatMap { leg =>
       grouped.get(leg).map { lines =>
-        val amount = rub(lines.map(line => kopecks(line.variationRub)).sum)
-        Clearing(
-          FuturesCashFlow(
-            leg.raw.contract,
-            FuturesCashKind.VariationMargin,
-            day.session.date,
-            day.session.dueOn,
-            amount
-          ),
-          pointValue(leg),
-          lines
+        val interim = leg.clearing.interim.map { input =>
+          val value = point(input.rubTickValue, leg.terms.priceStep)
+          clearingEvent(leg, day.session, value, lines.map(_.at(input.settlement, value)))
+        }
+        val value = pointValue(leg)
+        // The main fixing reprices the whole day, including units sold before interim clearing.
+        val gross = lines.map(_.at(leg.clearing.settlement, value))
+        val net = interim.fold(gross)(event =>
+          gross.zip(event.marks).map { case (mainMark, interimMark) =>
+            mainMark.copy(interimRub = interimMark.variationRub)
+          }
         )
+        val estimate = leg.clearing.interim.flatMap { input =>
+          input.origin match {
+            case FuturesSettlementOrigin.Official => None
+            case origin: FuturesSettlementOrigin.EstimatedMinuteClose =>
+              Option.when(lines.exists(_.exitPrice.isEmpty))(
+                FuturesEstimatedSettlement(
+                  day.session.date,
+                  leg.raw.contract,
+                  input.settlement,
+                  origin
+                )
+              )
+          }
+        }
+        LegClearing(interim, clearingEvent(leg, day.session, value, net), estimate)
       }
     }
+    DayClearing(
+      phases.flatMap(_.interim),
+      phases.map(_.main),
+      phases.flatMap(_.estimatedSettlement)
+    )
   }
 
-  private def makeMark(leg: FuturesLeg, n: Long, from: BigDecimal, to: BigDecimal): FuturesMark = {
-    val value = pointValue(leg)
-    FuturesMark(n, from, to, rub(mark(from, value)), rub(mark(to, value)))
-  }
+  private def clearingEvent(
+    leg: FuturesLeg,
+    session: FuturesSession,
+    pointValue: BigDecimal,
+    marks: Vector[FuturesMark]
+  ): Clearing =
+    Clearing(
+      FuturesCashFlow(
+        leg.raw.contract,
+        FuturesCashKind.VariationMargin,
+        session.date,
+        session.dueOn,
+        rub(marks.map(line => kopecks(line.variationRub)).sum)
+      ),
+      pointValue,
+      marks
+    )
 
   private def unpaidRub(account: Account, kind: FuturesCashKind): BigDecimal =
     rub(account.unpaid.iterator.filter(_.kind == kind).map(flow => kopecks(flow.amountRub)).sum)
@@ -457,7 +553,7 @@ object FuturesBacktestEngine {
   private def decide(
     account: Account,
     day: FuturesTradingDay,
-    logicalId: String,
+    plan: FuturesPlan,
     history: Vector[FuturesSignalBar],
     available: BigInt,
     strategy: FuturesStrategy,
@@ -474,13 +570,14 @@ object FuturesBacktestEngine {
       Right(None -> blocked.toVector.map(DecisionSuppressed(contract, _)))
     else {
       val context = FuturesDecision(
-        logicalId,
+        plan.logicalId,
         contract,
         history,
         holding.map(_.quantity).getOrElse(0L),
         holding.map(_.entryDate),
         rub(account.equity),
-        rub(available)
+        rub(available),
+        plan.historicalWarmup
       )
       val intent = strategy.decide(context)
       if (requested(intent).exists(_ <= 0))

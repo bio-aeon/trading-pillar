@@ -3,8 +3,13 @@ package st.btu.trading.pillar.strategy.backtest.futures
 import org.specs2.mutable.Specification
 import st.btu.trading.pillar.models.domain.{Broker, BrokerInstrumentId, InstrumentKey}
 import st.btu.trading.pillar.strategy.StrategyId
+import st.btu.trading.pillar.strategy.backtest.futures.FuturesEventDetail.{
+  CashPosted,
+  Clearing,
+  MarginCall
+}
 
-import java.time.{Instant, LocalDate, ZoneOffset}
+import java.time.{Instant, LocalDate}
 
 class FuturesBacktestEngineSpec extends Specification {
   private val Old = InstrumentKey(Broker.Tinkoff, BrokerInstrumentId("SFZ6"))
@@ -22,6 +27,10 @@ class FuturesBacktestEngineSpec extends Specification {
     "example"
   )
   private val Hold = strategy(_ => FuturesIntent.Hold("hold"))
+  private val EstimatedPrice = BigDecimal(95)
+
+  private def estimated(date: LocalDate): FuturesInterimClearing =
+    FuturesInterimClearing(EstimatedPrice, Terms.priceStep, FuturesTestSessions.lastMinute(date))
 
   private def strategy(decision: FuturesDecision => FuturesIntent): FuturesStrategy =
     new FuturesStrategy {
@@ -44,10 +53,10 @@ class FuturesBacktestEngineSpec extends Specification {
     outgoing: Option[FuturesLeg] = None,
     offset: BigDecimal = 0,
     fee: BigInt = 0,
-    slippage: Int = 0
+    slippage: Int = 0,
+    interim: Option[FuturesInterimClearing] = None
   ): FuturesTradingDay = {
-    val openAt = date.atStartOfDay(ZoneOffset.UTC).toInstant
-    val clearing = FuturesClearingInput(settlement, pointValue * BigDecimal("0.01"))
+    val clearing = FuturesClearingInput(settlement, pointValue * Terms.priceStep, interim)
     val raw =
       FuturesRawBar(key, date, open, open.max(close), open.min(close), close, 100, Some(clearing))
     val leg = FuturesLeg(raw, Terms, clearing, Some(pointValue), reserve)
@@ -62,7 +71,7 @@ class FuturesBacktestEngineSpec extends Specification {
       offset
     )
     FuturesTradingDay(
-      FuturesSession(date, openAt, openAt.plusSeconds(3600), openAt.plusSeconds(7200), due),
+      FuturesTestSessions.session(date, due, interim),
       signal,
       leg,
       outgoing,
@@ -246,6 +255,192 @@ class FuturesBacktestEngineSpec extends Specification {
           points.last.availableRub,
           points.last.unsettledVmRub
         ) must_== ((BigDecimal(1005), BigDecimal(1000), BigDecimal(895), BigDecimal(5)))
+      }
+    }
+
+    "same-day clearing" >> {
+      "posts each rounded mark and carries the main settlement forward" >> {
+        val main = BigDecimal("103.29")
+        val mainPointValue = BigDecimal("3.33333")
+        val session = day(
+          Start,
+          Old,
+          100,
+          103,
+          main,
+          mainPointValue,
+          100,
+          Start,
+          interim = Some(FuturesInterimClearing(BigDecimal("97.31"), BigDecimal("0.0211111")))
+        )
+        val run = result(Vector(session), 1000, seed(100, quantity = 2))
+        val interimFlow =
+          FuturesCashFlow(Old, FuturesCashKind.VariationMargin, Start, Start, BigDecimal("-11.36"))
+        val mainFlow = interimFlow.copy(amountRub = BigDecimal("33.30"))
+        val cashEvents = run.events.map(_.detail).collect {
+          case Clearing(flow, _, _) => Left(flow)
+          case CashPosted(flow) => Right(flow)
+        }
+        val last = run.curve.last
+        (
+          cashEvents,
+          last.settledRub,
+          last.availableRub,
+          last.holding.map(h => h.settlement -> h.pointValue),
+          run.outstanding
+        ) must_== ((
+          Vector(Left(interimFlow), Right(interimFlow), Left(mainFlow), Right(mainFlow)),
+          BigDecimal("1021.94"),
+          BigDecimal("821.94"),
+          Some(main -> mainPointValue),
+          Vector.empty
+        ))
+      }
+
+      "counts one estimated price per contract and date across opening and carried quantities" >> {
+        val next = Start.plusDays(1)
+        val days = Vector(
+          day(Start, Old, 100, 94, 100, 1, 100, Start, interim = Some(estimated(Start))),
+          day(next, Old, 100, 94, 100, 1, 100, next, interim = Some(estimated(next)))
+        )
+        val add = strategy(_ => FuturesIntent.Add(1, "add"))
+        FuturesBacktestEngine
+          .simulate(plan(days, 1000), add, Some(seed(100)))
+          .map(run => (run.metrics.estimatedMarks, run.estimatedSettlements)) must beRight(
+          2 -> Vector(
+            FuturesEstimatedSettlement(
+              Start,
+              Old,
+              EstimatedPrice,
+              FuturesTestSessions.lastMinute(Start)
+            ),
+            FuturesEstimatedSettlement(
+              next,
+              Old,
+              EstimatedPrice,
+              FuturesTestSessions.lastMinute(next)
+            )
+          )
+        )
+      }
+
+      "excludes estimated prices for flat days and contracts closed at the open" >> {
+        val session =
+          day(Start, Old, 100, 94, 100, 1, 100, Start, interim = Some(estimated(Start)))
+        val flat = FuturesBacktestEngine.run(plan(Vector(session), 1000), Hold)
+        val closed = result(Vector(session.copy(atCutoff = true)), 1000)
+        val runs = Vector(flat.toOption.get, closed)
+        runs.map(run => (run.metrics.estimatedMarks, run.estimatedSettlements)) must_==
+          Vector(0 -> Vector.empty, 0 -> Vector.empty)
+      }
+
+      "reprices both roll legs at the main fixing and posts each fill fee once" >> {
+        val outgoing = day(
+          Roll,
+          Old,
+          110,
+          120,
+          120,
+          3,
+          100,
+          Roll,
+          interim = Some(FuturesInterimClearing(95, BigDecimal("0.02")))
+        ).active
+        val session = day(
+          Roll,
+          Next,
+          200,
+          210,
+          210,
+          5,
+          100,
+          Roll,
+          outgoing = Some(outgoing),
+          fee = 250,
+          interim = Some(FuturesInterimClearing(190, BigDecimal("0.04")))
+        )
+        val run = result(Vector(session), 1000)
+        val amounts = run.events.collect { case FuturesEvent(_, Clearing(flow, _, marks)) =>
+          (flow.contract, flow.amountRub, marks.map(_.interimRub))
+        }
+        val fees = run.events.collect {
+          case FuturesEvent(_, CashPosted(flow)) if flow.kind == FuturesCashKind.Fee =>
+            flow.contract -> flow.amountRub
+        }
+        (amounts, fees, run.metrics.variationRub, run.curve.last.settledRub) must_== ((
+          Vector(
+            (Old, BigDecimal(20), Vector(BigDecimal(0))),
+            (Next, BigDecimal(-40), Vector(BigDecimal(0))),
+            (Old, BigDecimal(10), Vector(BigDecimal(20))),
+            (Next, BigDecimal(90), Vector(BigDecimal(-40)))
+          ),
+          Vector(Old -> BigDecimal("-2.50"), Next -> BigDecimal("-2.50")),
+          BigDecimal(80),
+          BigDecimal(1075)
+        ))
+      }
+
+      "requires a next-opening exit after an interim shortfall even if main clearing recovers" >> {
+        val loss = day(
+          Start,
+          Old,
+          100,
+          105,
+          105,
+          2,
+          100,
+          Start,
+          interim = Some(FuturesInterimClearing(80, Terms.priceStep))
+        )
+        val next = Start.plusDays(1)
+        val liquidation = day(next, Old, 106, 106, 106, 3, 100, next)
+        val pending = result(Vector(loss), 110)
+        val closed = result(Vector(loss, liquidation), 110)
+        val triggers = pending.events.collect { case FuturesEvent(_, MarginCall(trigger, _)) =>
+          trigger
+        }
+        (
+          pending.status,
+          pending.curve.last.availableRub,
+          pending.exitShortfallRub,
+          triggers,
+          fills(closed).map(_.cause),
+          closed.curve.last.settledRub
+        ) must_== ((
+          FuturesStatus.ExitPending,
+          BigDecimal(20),
+          Some(BigDecimal(10)),
+          Vector(FuturesCallTrigger.InterimClearing),
+          Vector(FuturesFillCause.MarginLiquidation),
+          BigDecimal(123)
+        ))
+      }
+
+      "reserves a fill fee when checking interim funds" >> {
+        val first = day(Start, Old, 100, 100, 100, 1, 100, Start)
+        val next = Start.plusDays(1)
+        val reduction = day(
+          next,
+          Old,
+          100,
+          101,
+          101,
+          2,
+          100,
+          next,
+          fee = 200,
+          interim = Some(FuturesInterimClearing(99, BigDecimal("1.01")))
+        )
+        val reduce = strategy(_ => FuturesIntent.Reduce(1, "reduce"))
+        val run = FuturesBacktestEngine
+          .simulate(plan(Vector(first, reduction), 202), reduce, Some(seed(100, quantity = 2)))
+          .toOption
+          .get
+        (run.status, run.exitShortfallRub, run.curve.last.settledRub) must_== ((
+          FuturesStatus.ExitPending,
+          Some(BigDecimal(1)),
+          BigDecimal(202)
+        ))
       }
     }
 

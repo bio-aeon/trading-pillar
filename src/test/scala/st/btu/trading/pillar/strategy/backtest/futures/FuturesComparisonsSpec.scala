@@ -5,7 +5,7 @@ import st.btu.trading.pillar.models.domain.{Broker, BrokerInstrumentId, Instrume
 import st.btu.trading.pillar.models.market.Ticker
 import st.btu.trading.pillar.strategy.StrategyId
 
-import java.time.{Instant, LocalDate, YearMonth, ZoneOffset}
+import java.time.{Instant, LocalDate, YearMonth}
 
 class FuturesComparisonsSpec extends Specification {
   private val Start = LocalDate.of(2024, 1, 1)
@@ -13,8 +13,7 @@ class FuturesComparisonsSpec extends Specification {
   private val Published = Instant.parse("2023-12-01T00:00:00Z")
   private val Sessions = (0 to 10).toVector.map { i =>
     val date = Start.plusDays(i.toLong)
-    val open = date.atStartOfDay(ZoneOffset.UTC).toInstant
-    FuturesSession(date, open, open.plusSeconds(3600), open.plusSeconds(7200), date.plusDays(1))
+    FuturesTestSessions.session(date, date.plusDays(1))
   }
   private val Terms =
     FuturesContractTerms(Start, Start.plusDays(10), Published, 1, 1, "USD", 1, "rule")
@@ -51,6 +50,8 @@ class FuturesComparisonsSpec extends Specification {
   )
   private val HoldId = StrategyId("hold")
   private val EntryId = StrategyId("enter")
+  private val Period = "period"
+  private val PeriodGrid = Map(Period -> (BigDecimal(1), BigDecimal(2), BigDecimal(1)))
   private val Factory = new FuturesStrategyFactory {
     val id = HoldId
     val version = "1"
@@ -58,16 +59,40 @@ class FuturesComparisonsSpec extends Specification {
       new FuturesStrategy {
         val id = HoldId
         val warmupBars = 1
-        val parameters = Map("period" -> overrides.getOrElse("period", "1"))
+        val parameters = Map(Period -> overrides.getOrElse(Period, "1"))
         val supportsSignedPrices = true
         def decide(context: FuturesDecision): FuturesIntent =
-          if (parameters("period") == "2" && context.quantity == 0) FuturesIntent.Add(1, "enter")
+          if (parameters(Period) == "2" && context.quantity == 0) FuturesIntent.Add(1, "enter")
           else FuturesIntent.Hold("hold")
       }
     )
   }
   private val Selector = FuturesSelection.Contract(Key)
   private val Range = FuturesRange(Start, Start.plusDays(4))
+  private val SelectionMode = FuturesWalkForwardMode.Selected(PeriodGrid)
+
+  private def marketWithEstimatedClearing: FuturesMarket = {
+    val ordinarySettlement = BigDecimal(101)
+    val estimatedDates = Set(Start.plusDays(1), Start.plusDays(3), Range.to)
+    val estimates = estimatedDates.map { date =>
+      date -> FuturesInterimClearing(ordinarySettlement, 1, FuturesTestSessions.lastMinute(date))
+    }.toMap
+    val sessions = Sessions.map { original =>
+      estimates.get(original.date).fold(original) { estimate =>
+        FuturesTestSessions.session(original.date, original.date, Some(estimate))
+      }
+    }
+    val bars = Bars.map { bar =>
+      val settlement = if (bar.date == Start.plusDays(2)) BigDecimal(103) else ordinarySettlement
+      bar.copy(
+        high = settlement,
+        close = settlement,
+        clearing = Some(FuturesClearingInput(settlement, 1, estimates.get(bar.date)))
+      )
+    }
+    Market.copy(sessions = sessions, bars = bars)
+  }
+
   private val EntryFactory = new FuturesStrategyFactory {
     val id = EntryId
     val version = "1"
@@ -103,7 +128,7 @@ class FuturesComparisonsSpec extends Specification {
           Range,
           profile,
           Factory,
-          Map("period" -> (BigDecimal(1), BigDecimal(2), BigDecimal(1)))
+          PeriodGrid
         ) must beLeft[FuturesFailure].like { case FuturesFailure.Input(date, key, field, _) =>
           (date, key, field) must_== ((Start.plusDays(4), next, "risk point value"))
         }
@@ -121,14 +146,7 @@ class FuturesComparisonsSpec extends Specification {
       }
 
       "keeps completed points with undefined Sharpe out of the ranking" >> {
-        FuturesComparisons.sweep(
-          Market,
-          Selector,
-          Range,
-          Profile,
-          Factory,
-          Map("period" -> (BigDecimal(1), BigDecimal(2), BigDecimal(1)))
-        ) must
+        FuturesComparisons.sweep(Market, Selector, Range, Profile, Factory, PeriodGrid) must
           beRight[FuturesSweepResult].like { case result =>
             result.points must haveSize(2)
             result.ranked must beEmpty
@@ -167,18 +185,79 @@ class FuturesComparisonsSpec extends Specification {
       }
 
       "reports no winner when training Sharpe is undefined" >> {
-        val mode = FuturesWalkForwardMode.Selected(
-          Map("period" -> (BigDecimal(1), BigDecimal(2), BigDecimal(1)))
-        )
-        FuturesComparisons.walkForward(Market, Selector, Range, Profile, Factory, mode, 3, 2) must
+        FuturesComparisons.walkForward(
+          Market,
+          Selector,
+          Range,
+          Profile,
+          Factory,
+          SelectionMode,
+          3,
+          2
+        ) must
           beRight[FuturesWalkForwardResult].like { case result =>
-            result.windows.head.status must_== FuturesWindowStatus.NoWinner
+            val window = result.windows.head
+            (window.status, window.trainingEstimatedMarks, window.testEstimatedMarks) must_==
+              ((FuturesWindowStatus.NoWinner, None, None))
             result.summary.definedReturns must_== 0
           }
+      }
+
+      "reports estimates from the winning training run and the fresh test" >> {
+        FuturesComparisons.walkForward(
+          marketWithEstimatedClearing,
+          Selector,
+          Range,
+          Profile,
+          Factory,
+          SelectionMode,
+          3,
+          2
+        ) must beRight[FuturesWalkForwardResult].like { case result =>
+          val window = result.windows.head
+          (window.parameters, window.trainingEstimatedMarks, window.testEstimatedMarks) must_==
+            ((Map("period" -> "2"), Some(1), Some(1)))
+        }
+      }
+
+      "retains the winning training count when a test bar is missing" >> {
+        val complete = marketWithEstimatedClearing
+        val missing = complete.copy(bars = complete.bars.filterNot(_.date == Range.to))
+        FuturesComparisons.walkForward(
+          missing,
+          Selector,
+          Range,
+          Profile,
+          Factory,
+          SelectionMode,
+          3,
+          2
+        ) must beRight[FuturesWalkForwardResult].like { case result =>
+          val window = result.windows.head
+          (window.status, window.trainingEstimatedMarks, window.testEstimatedMarks) must_==
+            ((FuturesWindowStatus.Failed(s"${Range.to} future bar - missing"), Some(1), None))
+        }
       }
     }
 
     "fixed walk-forward" >> {
+      "counts the first test day's estimate against the inherited position" >> {
+        FuturesComparisons.walkForward(
+          marketWithEstimatedClearing,
+          Selector,
+          Range,
+          Profile,
+          EntryFactory,
+          FuturesWalkForwardMode.Fixed(Map.empty),
+          3,
+          2
+        ) must beRight[FuturesWalkForwardResult].like { case result =>
+          val window = result.windows.head
+          (window.trainingEstimatedMarks, window.testEstimatedMarks) must_==
+            ((Some(1), Some(2)))
+        }
+      }
+
       "reports missing archive data for a scheduled test interval" >> {
         FuturesComparisons.walkForward(
           Market.copy(coveredTo = Start.plusDays(2)),
@@ -253,6 +332,8 @@ class FuturesComparisonsSpec extends Specification {
             result.windows.head.netRub must beSome(BigDecimal(0))
             result.windows.head.testClosedTrips must beSome(0)
             result.windows.head.testWinRate must beNone
+            result.windows.head.trainingEstimatedMarks must beSome(0)
+            result.windows.head.testEstimatedMarks must beSome(0)
           }
       }
 

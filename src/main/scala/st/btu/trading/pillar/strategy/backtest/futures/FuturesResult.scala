@@ -62,23 +62,34 @@ final case class FuturesCashFlow(
   amountRub: BigDecimal
 )
 
-/** A group of contracts sharing the same two marks in one clearing. */
+/** A group of contracts sharing the same two marks in one clearing. `interimRub` is the signed
+  * amount already posted for the entire group, in rubles.
+  */
 final case class FuturesMark(
   quantity: Long,
   reference: BigDecimal,
   end: BigDecimal,
   fromRub: BigDecimal,
-  toRub: BigDecimal
+  toRub: BigDecimal,
+  interimRub: BigDecimal = 0
 ) {
 
-  /** Returns the signed mark difference across this group in RUB. */
+  /** Returns the signed amount still due for this group at the current clearing, in RUB. */
   def variationRub: BigDecimal =
-    FuturesMoney.rub((FuturesMoney.kopecks(toRub) - FuturesMoney.kopecks(fromRub)) * quantity)
+    FuturesMoney.rub(
+      (FuturesMoney.kopecks(toRub) - FuturesMoney.kopecks(fromRub)) * quantity -
+        FuturesMoney.kopecks(interimRub)
+    )
 }
 
 /** The phase that committed a still-open position to liquidation. */
 enum FuturesCallTrigger {
   case ReserveChange, OpeningGap, Clearing
+
+  /** An interim shortfall requires liquidation at the next open even if the main clearing restores
+    * sufficient funds.
+    */
+  case InterimClearing
 }
 
 /** The reason an actionable order did not result in a fill. */
@@ -124,7 +135,12 @@ final case class FuturesEquityPoint(
   holding: Option[FuturesHolding]
 )
 
-/** Performance and execution attribution for the scored portion of a simulation. */
+/** Performance and execution attribution for the scored portion of a simulation.
+  *
+  * @param estimatedMarks
+  *   number of distinct contract and trading date pairs whose estimated price marked open positions
+  *   at interim clearing
+  */
 final case class FuturesMetrics(
   netRub: BigDecimal,
   totalReturn: Option[BigDecimal],
@@ -141,10 +157,25 @@ final case class FuturesMetrics(
   marginCalls: Int,
   forcedExits: Int,
   failedReplacements: Int,
-  winRate: Option[BigDecimal]
+  winRate: Option[BigDecimal],
+  estimatedMarks: Int = 0
 )
 
-/** Complete result of one deterministic futures simulation. */
+/** A minute close used to mark open contracts at interim clearing, with its source observation. The
+  * settlement is in raw quotation units.
+  */
+final case class FuturesEstimatedSettlement(
+  date: LocalDate,
+  contract: InstrumentKey,
+  settlement: BigDecimal,
+  origin: FuturesSettlementOrigin.EstimatedMinuteClose
+)
+
+/** Complete result of one deterministic futures simulation.
+  *
+  * @param estimatedSettlements
+  *   estimates used to mark open exposure in clearing order, once per contract and trading date
+  */
 final case class FuturesResult(
   strategyId: StrategyId,
   parameters: Map[String, String],
@@ -155,7 +186,8 @@ final case class FuturesResult(
   metrics: FuturesMetrics,
   curve: Vector[FuturesEquityPoint],
   events: Vector[FuturesEvent],
-  outstanding: Vector[FuturesCashFlow]
+  outstanding: Vector[FuturesCashFlow],
+  estimatedSettlements: Vector[FuturesEstimatedSettlement] = Vector.empty
 ) {
 
   /** Returns the original funding deficit behind a mandatory exit left outstanding. */

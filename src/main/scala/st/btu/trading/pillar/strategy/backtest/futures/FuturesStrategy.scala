@@ -18,6 +18,9 @@ trait FuturesStrategy {
   /** Whether this strategy accepts zero and negative signal prices. */
   def supportsSignedPrices: Boolean
 
+  /** Whether the strategy consumes historical prices without broker instrument identities. */
+  def supportsPriceOnlyWarmup: Boolean = false
+
   /** Returns the intent to execute at the next opening. */
   def decide(context: FuturesDecision): FuturesIntent
 }
@@ -96,15 +99,11 @@ private final class FuturesMovingAverageCrossover(val id: StrategyId, fast: Int,
     MovingAverageCrossover.SlowKey -> slow.toString
   )
   val supportsSignedPrices: Boolean = true
+  override val supportsPriceOnlyWarmup: Boolean = true
 
   def decide(context: FuturesDecision): FuturesIntent = {
     val name = s"Moving Average Crossover ($fast/$slow)"
-    MovingAverageCrossover.decision(
-      context.history.map(_.close),
-      fast,
-      slow,
-      context.quantity > 0
-    ) match {
+    MovingAverageCrossover.decision(context.signalCloses, fast, slow, context.quantity > 0) match {
       case Some(MovingAverageCrossover.Decision.Buy) =>
         FuturesIntent.Capacity(s"$name: fast SMA crossed above slow SMA")
       case Some(MovingAverageCrossover.Decision.Sell) =>

@@ -457,11 +457,26 @@ requested market slice and risk input for each already-listed replacement withou
 a funding profile. Preparation validates dated quote terms and tick alignment on
 warm-up bars. Clearing inputs and reserves apply to scored dates.
 
+A market can carry a `FuturesWarmupHistory` before its scoring coverage. Supply
+raw OHLCV by exchange maturity, its quotation units, and a calendar of trading
+dates and closures through the day before scoring coverage starts. Identify each
+warm-up listing with a `FuturesExchangeSymbol` and a `FuturesBoard`. The calendar
+and raw openings drive the same chain adjustment across both periods.
+
+Pass the first warm-up date as the validation anchor to check the full history
+before publishing. If an already-listed replacement rolls on the first scored
+date, retain the preceding trading session and its main settlement for the
+replacement in the execution archive. The price-only bars supply the signal.
+Only the exact preceding session can supply the opening risk value.
+
 Different `FuturesStrategy` implementations can run on the same inputs. A strategy
 sees completed signal bars, its logical position and the simulated funds. Its
 intent can add a fixed number of contracts, use available capacity, reduce, exit
 or hold. Decisions can fill at the following opening. The reference crossover
-factory supports configurable moving-average periods.
+factory supports configurable moving-average periods and reads both histories
+through `FuturesDecision.signalCloses`. Strategies that consume the price-only
+history declare `supportsPriceOnlyWarmup` and can read its adjusted bars from
+`FuturesDecision.historicalWarmup`.
 
 On a chain switch the successor's signal open is aligned to the outgoing open
 with a forward additive offset. Earlier signal bars keep their original values.
@@ -472,17 +487,49 @@ at the next modeled opening. If the run finishes first, the result records the
 pending exit and open exposure.
 
 The ledger distinguishes settled cash, unpaid variation margin and fees, and
-reserved collateral. It values both marks in a clearing with that day's point
-value, rounds each mark to kopecks, and records the payment date. Credits fund
+reserved collateral. It values both marks in a clearing with that clearing's
+point value, rounds each mark to kopecks, and records the payment date. Credits fund
 future orders after payment. Debit and fee reserves reduce available funds from
 accrual. User-supplied collateral and execution costs describe the scenario.
+
+For a session with an interim payment, set `FuturesSession.interimAt` between
+the opening and main cash session and set `dueOn` to the trading date. Supply
+`FuturesClearingInput.interim` with a separate settlement and RUB tick value
+for every scored leg, including both sides of a roll. The engine posts the
+interim result and checks collateral while reserving fees. An interim shortfall
+commits the position to exit at the next opening even if funds recover.
+
+An interim price defaults to `FuturesSettlementOrigin.Official`. For an estimate,
+use `EstimatedMinuteClose` with the UTC minute start, positive traded volume and
+the source's 64 hexadecimal SHA-256 digits. The full minute must fall between
+the session open and interim cutoff. The estimated close must fall within the
+contract's daily low and high, inclusive. Official settlements can fall outside
+that range. The RUB tick fixing is still required.
+`FuturesMetrics.estimatedMarks` counts each scored contract and date once when
+that estimated price marks a position still open at interim clearing. Inspect
+`FuturesResult.estimatedSettlements` for the date, contract, raw price and
+source minute of each estimate used, in clearing order.
+
+The main clearing reprices the whole day at the main fixing, including units
+closed at the open. Each `FuturesMark.interimRub` records the signed amount
+already posted for that group. Only the difference is posted at the main
+clearing. The main settlement and point value carry into the next opening.
+Each scored trading date produces one equity point and either a strategy
+decision or a `DecisionSuppressed` event explaining why the strategy was
+skipped. A same-day decision may coincide with the start of the next trading
+date's evening session.
 
 `FuturesComparisons.sweep` runs up to 100 grid points with a common history anchor.
 A missing market input used by any candidate fails the comparison.
 `FuturesComparisons.walkForward` carries a fixed strategy's exposure into its test
 interval. When training selects the strategy parameters, the test starts flat
-with the training signal prefix and its own starting cash. Results expose fills,
-switches, clearings, margin calls, skipped orders and daily equity in event order.
+with the training signal prefix and its own starting cash.
+
+Each `FuturesWindow` reports `trainingEstimatedMarks` and `testEstimatedMarks`.
+Fixed runs count marks on inherited positions from the first test date onward
+in the test. For parameter selection the training count belongs to the winning
+candidate alone. A completed interval with no estimates reports `Some(0)`.
+An unavailable result, such as a window with no winner, reports `None`.
 
 ## Persistence and JSON layout
 

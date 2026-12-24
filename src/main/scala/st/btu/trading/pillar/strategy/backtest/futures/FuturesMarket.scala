@@ -15,16 +15,27 @@ enum FuturesSelection {
 
 /** A dated trading and settlement schedule with archived information cutoffs in UTC.
   *
-  * `paymentAt` is the cash session for previously accrued obligations. `dueOn` is the trading date
-  * on which this day's new obligations settle.
+  * `dueOn` is the trading date on which new obligations settle. `paymentAt` starts the main cash
+  * session. A same-day schedule can also post an interim mark at `interimAt`.
   */
 final case class FuturesSession(
   date: LocalDate,
   openAt: Instant,
   paymentAt: Instant,
   decisionAt: Instant,
-  dueOn: LocalDate
-)
+  dueOn: LocalDate,
+  interimAt: Option[Instant] = None
+) {
+
+  /** Checks the sequence of clearing phases, including immediate payment of interim marks. */
+  def validTiming: Boolean =
+    openAt.isBefore(paymentAt) && paymentAt.isBefore(decisionAt) && !dueOn.isBefore(date) &&
+      interimAt.forall(at => dueOn == date && openAt.isBefore(at) && at.isBefore(paymentAt))
+
+  /** A same-day clearing can end exactly at the start of the next evening session. */
+  def precedes(next: FuturesSession): Boolean =
+    decisionAt.isBefore(next.openAt) || (dueOn == date && decisionAt == next.openAt)
+}
 
 /** A cash-settled maturity with its exchange symbol, broker key and effective specifications. */
 final case class FuturesContract(
@@ -82,8 +93,33 @@ object FuturesContractTerms {
     )
 }
 
-/** The exchange settlement and the exact RUB tick used to compute that day's cash P&L. */
-final case class FuturesClearingInput(settlement: BigDecimal, rubTickValue: BigDecimal)
+/** Identifies the source of an interim settlement price. */
+enum FuturesSettlementOrigin {
+
+  /** The published clearing price. */
+  case Official
+
+  /** A completed minute bar with its UTC start, traded volume and source SHA-256 digest. */
+  case EstimatedMinuteClose(startAt: Instant, volume: Long, sourceSha256: String)
+}
+
+/** The interim settlement in quote units, its price provenance and its independently fixed RUB
+  * value per tick.
+  */
+final case class FuturesInterimClearing(
+  settlement: BigDecimal,
+  rubTickValue: BigDecimal,
+  origin: FuturesSettlementOrigin = FuturesSettlementOrigin.Official
+)
+
+/** The main settlement and exact RUB tick for the entire day's P&L. An interim payment is credited
+  * against that total at the main clearing.
+  */
+final case class FuturesClearingInput(
+  settlement: BigDecimal,
+  rubTickValue: BigDecimal,
+  interim: Option[FuturesInterimClearing] = None
+)
 
 /** One raw exchange OHLCV record, optionally carrying settlement for a scored trading day. */
 final case class FuturesRawBar(
@@ -97,9 +133,44 @@ final case class FuturesRawBar(
   clearing: Option[FuturesClearingInput]
 )
 
-/** One immutable daily archive. Bounds include exchange closures. Session rows beyond them can
-  * define roll and payment dates. The calendar label identifies the published schedule and records
-  * the retrospective assumption when a contemporaneous calendar is unavailable.
+/** Exchange listing and quotation units for a maturity used to warm a strategy's signals. */
+final case class FuturesWarmupContract(
+  exchangeSymbol: FuturesExchangeSymbol,
+  board: FuturesBoard,
+  maturity: YearMonth,
+  firstTrade: LocalDate,
+  lastTrade: LocalDate,
+  priceStep: BigDecimal,
+  nominalTick: BigDecimal,
+  quoteCurrency: Currency,
+  lot: BigDecimal
+)
+
+/** One price-only observation identified by exchange trading date and maturity. */
+final case class FuturesWarmupBar(
+  maturity: YearMonth,
+  date: LocalDate,
+  open: BigDecimal,
+  high: BigDecimal,
+  low: BigDecimal,
+  close: BigDecimal,
+  volume: Long
+)
+
+/** Raw prices and exchange trading dates before the archive's scoring coverage. Trading dates and
+  * closures together cover every date through the day before scoring coverage starts.
+  */
+final case class FuturesWarmupHistory(
+  calendar: String,
+  sessions: Vector[LocalDate],
+  closedDates: Vector[LocalDate],
+  contracts: Vector[FuturesWarmupContract],
+  bars: Vector[FuturesWarmupBar]
+)
+
+/** One immutable daily archive. Scoring bounds include exchange closures and separate price-only
+  * history can supply earlier strategy inputs. Session rows beyond the scoring bounds can define
+  * roll and payment dates. The calendar label identifies the published or retrospective schedule.
   */
 final case class FuturesMarket(
   family: FuturesFamily,
@@ -109,7 +180,8 @@ final case class FuturesMarket(
   sessions: Vector[FuturesSession],
   contracts: Vector[FuturesContract],
   bars: Vector[FuturesRawBar],
-  unlistedQuarters: Set[YearMonth] = Set.empty
+  unlistedQuarters: Set[YearMonth] = Set.empty,
+  warmup: Option[FuturesWarmupHistory] = None
 )
 
 /** A dated client margin scenario, quoted in RUB per contract on an inclusive interval. */
@@ -178,7 +250,9 @@ final case class FuturesSignalBar(
   offset: BigDecimal
 )
 
-/** Latest completed signal history and the simulated position and funds at decision time. */
+/** Latest completed signal history and the simulated position and funds at decision time.
+  * `historicalWarmup` contains adjusted exchange observations preceding the broker-keyed `history`.
+  */
 final case class FuturesDecision(
   logicalId: String,
   active: InstrumentKey,
@@ -186,8 +260,13 @@ final case class FuturesDecision(
   quantity: Long,
   entryDate: Option[LocalDate],
   equityRub: BigDecimal,
-  availableRub: BigDecimal
-)
+  availableRub: BigDecimal,
+  historicalWarmup: Vector[FuturesWarmupBar] = Vector.empty
+) {
+
+  /** Returns the adjusted closes in trading-date order through the current decision. */
+  def signalCloses: Vector[BigDecimal] = historicalWarmup.map(_.close) ++ history.map(_.close)
+}
 
 /** An invalid request, insufficient history, or a dated gap in market and execution inputs. */
 enum FuturesFailure(message: String) extends Exception(message) {
@@ -241,5 +320,6 @@ final class FuturesPlan private[futures] (
   val calendar: String,
   val profile: FuturesProfile,
   private[futures] val warmup: Vector[FuturesSignalBar],
-  private[futures] val days: Vector[FuturesTradingDay]
+  private[futures] val days: Vector[FuturesTradingDay],
+  private[futures] val historicalWarmup: Vector[FuturesWarmupBar] = Vector.empty
 )

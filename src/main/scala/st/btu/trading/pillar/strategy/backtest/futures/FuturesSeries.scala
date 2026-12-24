@@ -2,9 +2,10 @@ package st.btu.trading.pillar.strategy.backtest.futures
 
 import cats.data.NonEmptyVector
 import cats.syntax.all.*
-import st.btu.trading.pillar.models.domain.InstrumentKey
+import st.btu.trading.pillar.models.domain.{Currency, InstrumentKey}
 
-import java.time.{LocalDate, YearMonth}
+import java.time.{Duration, Instant, LocalDate, YearMonth}
+import java.time.temporal.ChronoUnit
 
 /** Prepares a pinned exchange archive for deterministic futures simulations. */
 object FuturesSeries {
@@ -13,13 +14,40 @@ object FuturesSeries {
   private val BarField = "bar"
   private val TermsField = "terms"
   private val ClearingField = "clearing"
+  private val InterimField = "interim clearing"
+  private val MinuteBarDuration = Duration.ofMinutes(1)
+  private val Sha256Hex = "[0-9a-fA-F]{64}".r
   private val ReserveField = "reserve"
+
+  private final case class QuoteUnits(
+    currency: Currency,
+    lot: BigDecimal,
+    priceStep: BigDecimal,
+    nominalTick: BigDecimal
+  )
+
+  private final case class Listing(
+    exchangeSymbol: FuturesExchangeSymbol,
+    board: FuturesBoard,
+    maturity: YearMonth,
+    firstTrade: LocalDate,
+    lastTrade: LocalDate
+  )
+
+  private final case class QuotedOpen(price: BigDecimal, units: QuoteUnits)
 
   private final case class Quote(
     contract: FuturesContract,
     raw: FuturesRawBar,
     terms: FuturesContractTerms
-  )
+  ) {
+    def units: QuoteUnits = quoteUnits(terms)
+    def opening: QuotedOpen = QuotedOpen(raw.open, units)
+  }
+
+  private final case class WarmupQuote(raw: FuturesWarmupBar, contract: FuturesWarmupContract) {
+    def opening: QuotedOpen = QuotedOpen(raw.open, quoteUnits(contract))
+  }
 
   private final case class MarketLeg(quote: Quote, clearing: FuturesClearingInput)
 
@@ -35,21 +63,23 @@ object FuturesSeries {
   private final case class MarketSlice(
     logicalId: String,
     anchor: LocalDate,
+    historicalWarmup: Vector[FuturesWarmupBar],
     warmup: Vector[FuturesSignalBar],
     days: Vector[MarketDay]
   )
 
   private final case class Selection(
     logicalId: String,
-    first: FuturesContract,
-    switches: Map[LocalDate, FuturesContract],
+    first: Listing,
+    switches: Map[LocalDate, Listing],
     cutoff: Option[LocalDate]
   )
 
   private final case class SignalSeries(
-    active: FuturesContract,
+    active: Listing,
     offset: BigDecimal,
-    terms: Option[FuturesContractTerms],
+    units: Option[QuoteUnits],
+    historicalWarmup: Vector[FuturesWarmupBar],
     warmup: Vector[FuturesSignalBar],
     days: Vector[MarketDay]
   )
@@ -75,7 +105,8 @@ object FuturesSeries {
       market.calendar,
       profile,
       slice.warmup,
-      days
+      days,
+      slice.historicalWarmup
     )
 
   /** Checks whether a selected archive range is ready to publish without a funding scenario.
@@ -114,6 +145,12 @@ object FuturesSeries {
       }
     }
   }
+
+  private[futures] def coveredSignalDates(market: FuturesMarket): Vector[LocalDate] =
+    market.warmup.toVector.flatMap(_.sessions) ++ market.sessions.iterator.map(_.date).filter {
+      date =>
+        !date.isBefore(market.coveredFrom) && !date.isAfter(market.coveredTo)
+    }
 
   private def validateRange(
     market: FuturesMarket,
@@ -157,14 +194,10 @@ object FuturesSeries {
         "Calendar dates must be unique and ordered"
       )
       _ <- sessions.traverse_ { s =>
-        requireInput(
-          s.openAt.isBefore(s.paymentAt) && s.paymentAt.isBefore(s.decisionAt) &&
-            s.dueOn.isAfter(s.date),
-          s"Invalid session timing or payment date on ${s.date}"
-        )
+        requireInput(s.validTiming, s"Invalid session timing or payment date on ${s.date}")
       }
       _ <- requireInput(
-        sessions.zip(sessions.drop(1)).forall { case (a, b) => a.decisionAt.isBefore(b.openAt) },
+        sessions.zip(sessions.drop(1)).forall { case (a, b) => a.precedes(b) },
         "Trading sessions overlap"
       )
       _ <- requireInput(
@@ -187,7 +220,56 @@ object FuturesSeries {
           )
         } yield ()
       }
-    } yield new Archive(market, contracts, dates.zipWithIndex.toMap, keys.zip(market.bars).toMap)
+      _ <- market.warmup.traverse_(validateWarmup(_, market.coveredFrom, contracts))
+    } yield new Archive(market, contracts, keys.zip(market.bars).toMap)
+  }
+
+  private def validateWarmup(
+    warmup: FuturesWarmupHistory,
+    coveredFrom: LocalDate,
+    contracts: Vector[FuturesContract]
+  ): Either[FuturesFailure, Unit] = {
+    val calendar = warmup.sessions ++ warmup.closedDates
+    val historical = warmup.contracts.map(contract => contract.maturity -> contract).toMap
+    val execution = contracts.map(contract => contract.maturity -> listing(contract)).toMap
+    val dates = warmup.sessions.toSet
+    val keys = warmup.bars.map(bar => (bar.maturity, bar.date))
+    for {
+      _ <- requireInput(warmup.calendar.trim.nonEmpty, "Warmup calendar scenario must be named")
+      _ <- requireInput(
+        warmup.sessions.nonEmpty && warmup.sessions == warmup.sessions.sorted &&
+          calendar.distinct.size == calendar.size && calendar.max.isBefore(coveredFrom) &&
+          ChronoUnit.DAYS.between(calendar.min, coveredFrom) == calendar.size.toLong,
+        "Warmup calendar must uniquely cover the dates immediately before the scoring archive"
+      )
+      _ <- requireInput(historical.size == warmup.contracts.size, "Duplicate warmup maturity")
+      _ <- requireInput(keys.distinct.size == keys.size, "Duplicate warmup bar")
+      _ <- warmup.contracts.traverse_ { contract =>
+        requireInput(
+          contract.exchangeSymbol.value.trim.nonEmpty && contract.board.value.trim.nonEmpty &&
+            !contract.firstTrade.isAfter(contract.lastTrade) && contract.priceStep > 0 &&
+            contract.nominalTick > 0 && contract.lot > 0 && contract.quoteCurrency.value.nonEmpty &&
+            execution.get(contract.maturity).forall(_ == listing(contract)),
+          s"Invalid or conflicting warmup listing for ${contract.exchangeSymbol.value}"
+        )
+      }
+      _ <- warmup.bars.traverse_ { bar =>
+        historical
+          .get(bar.maturity)
+          .toRight(
+            FuturesFailure.Invalid(s"Unknown warmup maturity ${bar.maturity} on ${bar.date}")
+          )
+          .flatMap { contract =>
+            requireInput(
+              dates.contains(bar.date) && !bar.date.isBefore(contract.firstTrade) &&
+                !bar.date.isAfter(contract.lastTrade) &&
+                validOhlcv(bar.open, bar.high, bar.low, bar.close, bar.volume) &&
+                pricesAligned(bar.open, bar.high, bar.low, bar.close, contract.priceStep),
+              s"Invalid warmup bar for ${contract.exchangeSymbol.value} on ${bar.date}"
+            )
+          }
+      }
+    } yield ()
   }
 
   private def validateIntervals(
@@ -208,20 +290,79 @@ object FuturesSeries {
   private def isListed(contract: FuturesContract, date: LocalDate): Boolean =
     !date.isBefore(contract.firstTrade) && !date.isAfter(contract.lastTrade)
 
-  private def compatible(a: FuturesContractTerms, b: FuturesContractTerms): Boolean =
-    a.quoteCurrency == b.quoteCurrency && a.lot == b.lot && a.priceStep > 0 && b.priceStep > 0 &&
+  private def listing(contract: FuturesContract): Listing =
+    Listing(
+      FuturesExchangeSymbol(contract.exchangeSymbol),
+      FuturesBoard(contract.board),
+      contract.maturity,
+      contract.firstTrade,
+      contract.lastTrade
+    )
+
+  private def listing(contract: FuturesWarmupContract): Listing =
+    Listing(
+      contract.exchangeSymbol,
+      contract.board,
+      contract.maturity,
+      contract.firstTrade,
+      contract.lastTrade
+    )
+
+  private def quoteUnits(terms: FuturesContractTerms): QuoteUnits =
+    QuoteUnits(terms.quoteCurrency, terms.lot, terms.priceStep, terms.nominalTick)
+
+  private def quoteUnits(contract: FuturesWarmupContract): QuoteUnits =
+    QuoteUnits(contract.quoteCurrency, contract.lot, contract.priceStep, contract.nominalTick)
+
+  private def compatible(a: QuoteUnits, b: QuoteUnits): Boolean =
+    a.currency == b.currency && a.lot == b.lot && a.priceStep > 0 && b.priceStep > 0 &&
       a.nominalTick > 0 && b.nominalTick > 0 &&
       a.nominalTick.bigDecimal
         .multiply(b.priceStep.bigDecimal)
         .compareTo(b.nominalTick.bigDecimal.multiply(a.priceStep.bigDecimal)) == 0
 
+  private def validOhlcv(
+    open: BigDecimal,
+    high: BigDecimal,
+    low: BigDecimal,
+    close: BigDecimal,
+    volume: Long
+  ): Boolean =
+    volume > 0 && low > 0 && high >= open && high >= close &&
+      low <= open && low <= close && low <= high
+
+  private def pricesAligned(
+    open: BigDecimal,
+    high: BigDecimal,
+    low: BigDecimal,
+    close: BigDecimal,
+    priceStep: BigDecimal
+  ): Boolean =
+    Vector(open, high, low, close).forall(price => price > 0 && price % priceStep == 0)
+
   private final class Archive(
     market: FuturesMarket,
     contracts: Vector[FuturesContract],
-    indices: Map[LocalDate, Int],
     bars: Map[(InstrumentKey, LocalDate), FuturesRawBar]
   ) {
     private val sessions = market.sessions
+    private val sessionByDate = sessions.map(session => session.date -> session).toMap
+    private val timeline = market.warmup.fold(sessions.map(_.date)) { history =>
+      history.sessions ++ sessions.iterator.map(_.date).dropWhile(_.isBefore(market.coveredFrom))
+    }
+    private val indices = timeline.zipWithIndex.toMap
+    private val executable = contracts.map(contract => contract.maturity -> contract).toMap
+    private val historical = market.warmup.toVector
+      .flatMap(_.contracts)
+      .map(contract => contract.maturity -> contract)
+      .toMap
+    private val historicalBars = market.warmup.toVector
+      .flatMap(_.bars)
+      .map(bar => (bar.maturity, bar.date) -> bar)
+      .toMap
+    private val maturities = (historical.view.mapValues(listing).toMap ++ executable.view
+      .mapValues(listing)
+      .toMap).values.toVector.sortBy(_.maturity)
 
     def slice(
       selection: FuturesSelection,
@@ -240,7 +381,7 @@ object FuturesSeries {
           scored.forall(s => indices.contains(s.dueOn)),
           "Calendar does not cover a scored session's payment date"
         )
-        anchor <- historyAnchor(covered.map(_.date), range, warmupBars)
+        anchor <- historyAnchor(coveredSignalDates(market), range, warmupBars)
         selected <- select(selection, scored.last.date)
         series <- buildSeries(
           selected,
@@ -248,7 +389,13 @@ object FuturesSeries {
           indices(scored.head.date),
           indices(scored.last.date)
         )
-      } yield MarketSlice(selected.logicalId, anchor, series.warmup, series.days)
+      } yield MarketSlice(
+        selected.logicalId,
+        anchor,
+        series.historicalWarmup,
+        series.warmup,
+        series.days
+      )
     }
 
     private def select(
@@ -266,16 +413,16 @@ object FuturesSeries {
               cutoff.forall(date => !scoredEnd.isAfter(date)),
               "Scoring range extends past contract cutoff"
             )
-          } yield Selection(contract.exchangeSymbol, contract, Map.empty, cutoff)
+          } yield Selection(contract.exchangeSymbol, listing(contract), Map.empty, cutoff)
         case FuturesSelection.Chain(family, lead) =>
           for {
             _ <- requireInput(
               family == market.family && lead > 0,
               "Invalid futures family or roll lead"
             )
-            _ <- requireInput(contracts.nonEmpty, "No contracts in family")
-            _ <- validateChainTerms()
-            listed = contracts.dropWhile(_.lastTrade.isBefore(sessions.head.date))
+            _ <- requireInput(maturities.nonEmpty, "No contracts in family")
+            _ <- validateMaturities()
+            listed = maturities.dropWhile(_.lastTrade.isBefore(timeline.head))
             _ <- requireInput(listed.nonEmpty, "No listed maturity in calendar")
             covered <- NonEmptyVector
               .fromVector(listed.dropWhile(c => indices.get(c.lastTrade).exists(_ < lead)))
@@ -289,7 +436,7 @@ object FuturesSeries {
       scoredEnd: LocalDate
     ): Either[FuturesFailure, Option[LocalDate]] =
       indices.get(contract.lastTrade) match {
-        case Some(index) if index > 0 => Right(Some(sessions(index - 1).date))
+        case Some(index) if index > 0 => Right(Some(timeline(index - 1)))
         case None
             if sessions
               .exists(s => s.date.isAfter(scoredEnd) && s.date.isBefore(contract.lastTrade)) =>
@@ -297,15 +444,15 @@ object FuturesSeries {
         case _ => Left(FuturesFailure.Invalid("Calendar does not cover contract cutoff"))
       }
 
-    private def validateChainTerms(): Either[FuturesFailure, Unit] =
+    private def validateMaturities(): Either[FuturesFailure, Unit] =
       for {
-        _ <- contracts.traverse_ { c =>
+        _ <- maturities.traverse_ { c =>
           requireInput(
             QuarterlyMaturityMonths.contains(c.maturity.getMonthValue),
             s"Non-quarterly maturity ${c.maturity}"
           )
         }
-        _ <- contracts.zip(contracts.drop(1)).traverse_ { case (a, b) =>
+        _ <- maturities.zip(maturities.drop(1)).traverse_ { case (a, b) =>
           for {
             _ <- requireInput(
               a.lastTrade.isBefore(b.lastTrade),
@@ -325,13 +472,13 @@ object FuturesSeries {
         .find(quarter => !market.unlistedQuarters.contains(quarter))
 
     private def chainSwitches(
-      covered: NonEmptyVector[FuturesContract],
+      covered: NonEmptyVector[Listing],
       lead: Int,
       scoredEnd: LocalDate
-    ): Either[FuturesFailure, Map[LocalDate, FuturesContract]] = {
-      def calendarCovers(contract: FuturesContract): Boolean =
-        sessions.iterator.count(s =>
-          s.date.isAfter(scoredEnd) && s.date.isBefore(contract.lastTrade)
+    ): Either[FuturesFailure, Map[LocalDate, Listing]] = {
+      def calendarCovers(contract: Listing): Boolean =
+        timeline.iterator.count(date =>
+          date.isAfter(scoredEnd) && date.isBefore(contract.lastTrade)
         ) >= lead
 
       val maturities = covered.toVector
@@ -342,17 +489,17 @@ object FuturesSeries {
           .traverse { case (old, next) =>
             indices.get(old.lastTrade) match {
               case Some(index) =>
-                sessions
+                timeline
                   .lift(index - lead)
                   .toRight(
                     FuturesFailure
-                      .Invalid(s"Calendar missing roll lookahead for ${old.exchangeSymbol}")
+                      .Invalid(s"Calendar missing roll lookahead for ${old.exchangeSymbol.value}")
                   )
-                  .map(session => Some(session.date -> next))
+                  .map(date => Some(date -> next))
               case None =>
                 requireInput(
                   calendarCovers(old),
-                  s"Calendar missing roll lookahead for ${old.exchangeSymbol}"
+                  s"Calendar missing roll lookahead for ${old.exchangeSymbol.value}"
                 )
                   .as(None)
             }
@@ -385,51 +532,99 @@ object FuturesSeries {
     ): Either[FuturesFailure, SignalSeries] = {
       val active = selection.switches.toVector
         .sortBy(_._1.toEpochDay)
-        .takeWhile { case (date, _) => !date.isAfter(sessions(anchor).date) }
+        .takeWhile { case (date, _) => !date.isAfter(timeline(anchor)) }
         .lastOption
         .fold(selection.first)(_._2)
-      val start = SignalSeries(active, 0, None, Vector.empty, Vector.empty)
+      val start = SignalSeries(active, 0, None, Vector.empty, Vector.empty, Vector.empty)
       (anchor to end).toVector.foldM(start) { (series, index) =>
-        val session = sessions(index)
-        val date = session.date
+        val date = timeline(index)
         val successor = if (index == anchor) None else selection.switches.get(date)
         val next = successor.getOrElse(series.active)
-        for {
-          outgoing <- successor.traverse(_ => quote(series.active, session))
-          active <- quote(next, session)
-          _ <- Either.cond(
-            outgoing.forall(old => compatible(old.terms, active.terms)),
-            (),
-            FuturesFailure.Input(date, next.key, TermsField, "incompatible roll quotation units")
-          )
-          _ <- Either.cond(
-            series.terms.forall(previous => compatible(previous, active.terms)),
-            (),
-            FuturesFailure.Input(date, next.key, TermsField, "incompatible signal quotation units")
-          )
-          offset = outgoing.fold(series.offset)(old =>
-            series.offset + (old.raw.open - active.raw.open)
-          )
-          signal = adjusted(active.raw, offset)
-          updated = series.copy(active = next, offset = offset, terms = Some(active.terms))
-          result <-
-            if (index < first) Right(updated.copy(warmup = updated.warmup :+ signal))
-            else
-              for {
-                current <- clearingLeg(active)
-                old <- outgoing.traverse(clearingLeg)
-                day = MarketDay(
-                  session,
-                  signal,
-                  current,
-                  old,
-                  selection.cutoff.contains(date),
-                  sessions.lift(index - 1)
-                )
-              } yield updated.copy(days = updated.days :+ day)
-        } yield result
+        if (date.isBefore(market.coveredFrom))
+          for {
+            outgoing <- successor.traverse(_ => historicalQuote(series.active, date))
+            active <- historicalQuote(next, date)
+            updated <- advanceSignal(
+              series,
+              next,
+              active.opening,
+              outgoing.map(_.opening),
+              reason =>
+                FuturesFailure.Invalid(s"$date ${next.exchangeSymbol.value} $TermsField - $reason")
+            )
+            signal = adjustedWarmup(active.raw, updated.offset)
+          } yield updated.copy(historicalWarmup = updated.historicalWarmup :+ signal)
+        else {
+          val session = sessionByDate(date)
+          for {
+            outgoing <- successor.traverse(_ => quote(series.active, session))
+            active <- quote(next, session)
+            updated <- advanceSignal(
+              series,
+              next,
+              active.opening,
+              outgoing.map(_.opening),
+              reason => FuturesFailure.Input(date, active.contract.key, TermsField, reason)
+            )
+            signal = adjusted(active.raw, updated.offset)
+            result <-
+              if (index < first) Right(updated.copy(warmup = updated.warmup :+ signal))
+              else
+                for {
+                  current <- clearingLeg(active, session)
+                  old <- outgoing.traverse(clearingLeg(_, session))
+                  day = MarketDay(
+                    session,
+                    signal,
+                    current,
+                    old,
+                    selection.cutoff.contains(date),
+                    timeline.lift(index - 1).flatMap(sessionByDate.get)
+                  )
+                } yield updated.copy(days = updated.days :+ day)
+          } yield result
+        }
       }
     }
+
+    private def advanceSignal(
+      series: SignalSeries,
+      next: Listing,
+      active: QuotedOpen,
+      outgoing: Option[QuotedOpen],
+      invalid: String => FuturesFailure
+    ): Either[FuturesFailure, SignalSeries] =
+      for {
+        _ <- Either.cond(
+          outgoing.forall(old => compatible(old.units, active.units)),
+          (),
+          invalid("incompatible roll quotation units")
+        )
+        _ <- Either.cond(
+          series.units.forall(previous => compatible(previous, active.units)),
+          (),
+          invalid("incompatible signal quotation units")
+        )
+        offset = outgoing.fold(series.offset)(old => series.offset + (old.price - active.price))
+      } yield series.copy(active = next, offset = offset, units = Some(active.units))
+
+    private def historicalQuote(
+      listing: Listing,
+      date: LocalDate
+    ): Either[FuturesFailure, WarmupQuote] =
+      (historicalBars.get((listing.maturity, date)), historical.get(listing.maturity))
+        .mapN(WarmupQuote.apply)
+        .toRight(
+          FuturesFailure.Invalid(s"$date ${listing.exchangeSymbol.value} warmup bar - missing")
+        )
+
+    private def adjustedWarmup(bar: FuturesWarmupBar, offset: BigDecimal): FuturesWarmupBar =
+      bar.copy(
+        open = bar.open + offset,
+        high = bar.high + offset,
+        low = bar.low + offset,
+        close = bar.close + offset
+      )
 
     private def adjusted(bar: FuturesRawBar, offset: BigDecimal): FuturesSignalBar =
       FuturesSignalBar(
@@ -443,13 +638,16 @@ object FuturesSeries {
         offset
       )
 
-    private def quote(
-      contract: FuturesContract,
-      session: FuturesSession
-    ): Either[FuturesFailure, Quote] = {
+    private def quote(listing: Listing, session: FuturesSession): Either[FuturesFailure, Quote] = {
       val date = session.date
-      val key = contract.key
       for {
+        contract <- executable
+          .get(listing.maturity)
+          .toRight(
+            FuturesFailure
+              .Invalid(s"$date ${listing.exchangeSymbol.value} has no execution listing")
+          )
+        key = contract.key
         _ <- Either.cond(
           isListed(contract, date),
           (),
@@ -457,8 +655,7 @@ object FuturesSeries {
         )
         bar <- bars.get((key, date)).toRight(FuturesFailure.Input(date, key, BarField, "missing"))
         _ <- Either.cond(
-          bar.volume > 0 && bar.low > 0 && bar.high >= bar.open && bar.high >= bar.close &&
-            bar.low <= bar.open && bar.low <= bar.close && bar.low <= bar.high,
+          validOhlcv(bar.open, bar.high, bar.low, bar.close, bar.volume),
           (),
           FuturesFailure.Input(date, key, BarField, "invalid OHLCV")
         )
@@ -470,9 +667,7 @@ object FuturesSeries {
           FuturesFailure.Input(date, key, TermsField, "invalid or not known at open")
         )
         _ <- Either.cond(
-          Vector(bar.open, bar.high, bar.low, bar.close).forall(p =>
-            p > 0 && p % terms.priceStep == 0
-          ),
+          pricesAligned(bar.open, bar.high, bar.low, bar.close, terms.priceStep),
           (),
           FuturesFailure.Input(
             date,
@@ -495,10 +690,19 @@ object FuturesSeries {
       clearing: FuturesClearingInput,
       terms: FuturesContractTerms
     ): Boolean =
-      clearing.rubTickValue > 0 && clearing.settlement > 0 &&
-        clearing.settlement % terms.priceStep == 0
+      validSettlement(clearing.settlement, clearing.rubTickValue, terms)
 
-    private def clearingLeg(quote: Quote): Either[FuturesFailure, MarketLeg] = {
+    private def validSettlement(
+      settlement: BigDecimal,
+      rubTickValue: BigDecimal,
+      terms: FuturesContractTerms
+    ): Boolean =
+      rubTickValue > 0 && settlement > 0 && settlement % terms.priceStep == 0
+
+    private def clearingLeg(
+      quote: Quote,
+      session: FuturesSession
+    ): Either[FuturesFailure, MarketLeg] = {
       val bar = quote.raw
       for {
         clearing <- bar.clearing.toRight(
@@ -514,7 +718,46 @@ object FuturesSeries {
             "invalid settlement or tick value"
           )
         )
+        _ <- (session.interimAt, clearing.interim) match {
+          case (None, None) => Right(())
+          case (None, Some(_)) =>
+            Left(FuturesFailure.Input(bar.date, bar.contract, InterimField, "not scheduled"))
+          case (Some(_), None) =>
+            Left(
+              FuturesFailure
+                .Input(bar.date, bar.contract, InterimField, "missing settlement or fixing")
+            )
+          case (Some(at), Some(mark)) =>
+            val invalid =
+              if (!validSettlement(mark.settlement, mark.rubTickValue, quote.terms))
+                Some("invalid settlement or tick value")
+              else
+                mark.origin match {
+                  case FuturesSettlementOrigin.Official => None
+                  case estimate: FuturesSettlementOrigin.EstimatedMinuteClose =>
+                    if (!validInterimEstimate(estimate, session.openAt, at))
+                      Some("invalid estimated minute close provenance")
+                    else if (mark.settlement < bar.low || mark.settlement > bar.high)
+                      Some("estimated minute close is outside the daily price range")
+                    else None
+                }
+            invalid
+              .toLeft(())
+              .leftMap(FuturesFailure.Input(bar.date, bar.contract, InterimField, _))
+        }
       } yield MarketLeg(quote, clearing)
+    }
+
+    private def validInterimEstimate(
+      estimate: FuturesSettlementOrigin.EstimatedMinuteClose,
+      openAt: Instant,
+      interimAt: Instant
+    ): Boolean = {
+      val startAt = estimate.startAt
+      estimate.volume > 0 && Sha256Hex.matches(estimate.sourceSha256) &&
+      startAt == startAt.truncatedTo(ChronoUnit.MINUTES) &&
+      !startAt.isBefore(openAt) &&
+      Duration.between(startAt, interimAt).compareTo(MinuteBarDuration) >= 0
     }
 
     private def observed(
@@ -544,8 +787,8 @@ object FuturesSeries {
         .collect {
           case (other, fixing)
               if compatible(
-                other,
-                terms
+                quoteUnits(other),
+                quote.units
               ) && other.nominalTick == terms.nominalTick && other.rule == terms.rule =>
             fixing.rubTickValue
         }

@@ -1,5 +1,6 @@
 package st.btu.trading.pillar.strategy.backtest.futures
 
+import cats.syntax.traverse.*
 import st.btu.trading.pillar.strategy.backtest.Grid
 import st.btu.trading.pillar.strategy.indicators.Indicators.divide
 
@@ -30,7 +31,15 @@ enum FuturesWindowStatus {
   case Failed(reason: String)
 }
 
-/** Training and test bounds, selected parameters and test-only performance. */
+/** Training and test bounds, selected parameters and test-only performance.
+  *
+  * @param trainingEstimatedMarks
+  *   estimated prices used during fixed training or by the winning candidate, absent if neither
+  *   result is available
+  * @param testEstimatedMarks
+  *   estimated prices used during the test, including marks on inherited positions, absent when the
+  *   test could not be evaluated
+  */
 final case class FuturesWindow(
   trainingFrom: LocalDate,
   trainingTo: LocalDate,
@@ -44,7 +53,9 @@ final case class FuturesWindow(
   inherited: Option[FuturesHolding],
   testClosedTrips: Option[Int],
   testWinRate: Option[BigDecimal],
-  terminalStatus: Option[FuturesStatus] = None
+  terminalStatus: Option[FuturesStatus] = None,
+  trainingEstimatedMarks: Option[Int] = None,
+  testEstimatedMarks: Option[Int] = None
 )
 
 /** Aggregate over windows with a defined test return. */
@@ -155,8 +166,7 @@ object FuturesComparisons {
       strategies.flatMap { candidates =>
         val warmup = candidates.map(_.warmupBars).maxOption.getOrElse(1)
         val dates = market.sessions.map(_.date)
-        val covered =
-          dates.filter(d => !d.isBefore(market.coveredFrom) && !d.isAfter(market.coveredTo))
+        val covered = FuturesSeries.coveredSignalDates(market)
         FuturesSeries.historyAnchor(covered, range, warmup).map { anchor =>
           val windows = Vector.newBuilder[FuturesWindow]
           var start = range.from
@@ -213,10 +223,9 @@ object FuturesComparisons {
     window: FuturesWindow,
     anchor: LocalDate
   ): FuturesWindow = {
-    def failed(message: String): FuturesWindow =
-      window.copy(status = FuturesWindowStatus.Failed(message))
-    val selected: Either[String, Option[Map[String, String]]] = mode match {
-      case FuturesWalkForwardMode.Fixed(parameters) => Right(Some(parameters))
+    val selected: Either[String, Option[FuturesWindow]] = mode match {
+      case FuturesWalkForwardMode.Fixed(parameters) =>
+        Right(Some(window.copy(parameters = parameters)))
       case FuturesWalkForwardMode.Selected(axes) =>
         sweep(
           market,
@@ -225,18 +234,29 @@ object FuturesComparisons {
           profile,
           factory,
           axes
-        ).left.map(_.getMessage).map(_.ranked.headOption.map(_.parameters))
+        ).left.map(_.getMessage).flatMap { grid =>
+          grid.ranked.headOption.traverse { winner =>
+            winner.result.map(run =>
+              window.copy(
+                parameters = winner.parameters,
+                trainingEstimatedMarks = Some(run.metrics.estimatedMarks)
+              )
+            )
+          }
+        }
     }
     selected match {
-      case Left(message) => failed(message)
+      case Left(message) => window.copy(status = FuturesWindowStatus.Failed(message))
       case Right(None) => window.copy(status = FuturesWindowStatus.NoWinner)
-      case Right(Some(parameters)) =>
+      case Right(Some(chosen)) =>
+        def failed(message: String): FuturesWindow =
+          chosen.copy(status = FuturesWindowStatus.Failed(message))
         val from = mode match {
           case FuturesWalkForwardMode.Fixed(_) => window.trainingFrom
           case FuturesWalkForwardMode.Selected(_) => window.testFrom
         }
         val result = for {
-          strategy <- factory.build(parameters)
+          strategy <- factory.build(chosen.parameters)
           plan <- FuturesSeries
             .prepare(
               market,
@@ -277,9 +297,10 @@ object FuturesComparisons {
                     case FuturesStatus.ExitPending => FuturesWindowStatus.ExitPending
                     case FuturesStatus.Insolvent => FuturesWindowStatus.Insolvent
                   }
-              window.copy(
+              val (trainingMarks, testMarks) =
+                run.estimatedSettlements.span(_.date.isBefore(window.testFrom))
+              chosen.copy(
                 status = status,
-                parameters = parameters,
                 baselineRub = Some(baseline),
                 netRub = Some(net),
                 totalReturn = Option.when(baseline > 0)(divide(net, baseline)),
@@ -288,7 +309,10 @@ object FuturesComparisons {
                 testWinRate = Option.when(trips.nonEmpty)(
                   divide(BigDecimal(trips.count(_ > 0)), BigDecimal(trips.size))
                 ),
-                terminalStatus = Some(run.status)
+                terminalStatus = Some(run.status),
+                trainingEstimatedMarks =
+                  Some(chosen.trainingEstimatedMarks.getOrElse(trainingMarks.size)),
+                testEstimatedMarks = Some(testMarks.size)
               )
             }
         }
